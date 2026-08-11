@@ -106,7 +106,7 @@ async function loadConflictSources() {
   );
 }
 
-async function checkForUpdate() {
+async function checkForUpdate(force = false) {
   const source = props.skill.sources.find((item) => item.from === "vibe-lib");
   if (!source?.origin) {
     updateCheck.value = null;
@@ -122,7 +122,9 @@ async function checkForUpdate() {
   const seq = ++updateRequestSeq;
   checkingUpdate.value = true;
   try {
-    const result = await skillsStore.checkSkillUpdate(props.skill.id);
+    // force=true：手动点击“重新检测”时绕过 60 分钟 TTL 缓存，
+    // 避免解决异常后重检仍命中旧错误结果
+    const result = await skillsStore.checkSkillUpdate(props.skill.id, force);
     if (seq !== updateRequestSeq) return;
     updateCheck.value = result;
   } catch (error: unknown) {
@@ -764,7 +766,7 @@ function getAgentNameFromPath(path: string): string {
             :disabled="checkingUpdate || updatingSkill"
             style="background: var(--c-primary-light); color: var(--c-primary);"
             :title="updateCheck?.error || t('manage.check_skill_update')"
-            @click="checkForUpdate"
+            @click="checkForUpdate(true)"
           >
             <CloudDownload :size="11" :class="{ 'animate-spin': checkingUpdate }" />
             {{ updateCheck?.available ? t('manage.skill_update_available') : t('manage.check_skill_update') }}

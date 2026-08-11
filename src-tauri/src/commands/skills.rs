@@ -378,18 +378,26 @@ pub async fn check_skill_update(skill_id: String) -> Result<SkillUpdateCheck, Vi
 }
 
 fn check_skill_update_sync(skill_id: String) -> Result<SkillUpdateCheck, VibeError> {
+    let result = check_skill_update_inner(&skill_id)?;
+    // 单技能检测结果也落盘（合并进 .vibe-update-checks.json）：
+    // 解决异常后重检成功，重启后 load_update_checks 不会从旧文件复活错误状态
+    merge_update_check(&result);
+    Ok(result)
+}
+
+fn check_skill_update_inner(skill_id: &str) -> Result<SkillUpdateCheck, VibeError> {
     // 直接读取中心库来源记录，避免每次单技能检测都触发全量扫描
     let vibe_dir = vibe_skills_dir()?;
-    let skill_path = vibe_dir.join(&skill_id);
+    let skill_path = vibe_dir.join(skill_id);
     if !skill_path.exists() && !vibe_fs::is_link(&skill_path) {
         return Err(VibeError::SkillNotFound {
-            skill_id: skill_id.clone(),
+            skill_id: skill_id.to_string(),
         });
     }
     let checked_at = datetime::chrono_now();
     let Some(origin) = read_skill_origin(&skill_path) else {
         return Ok(SkillUpdateCheck {
-            skill_id,
+            skill_id: skill_id.to_string(),
             method: "unknown".to_string(),
             available: false,
             current_commit: None,
@@ -399,7 +407,29 @@ fn check_skill_update_sync(skill_id: String) -> Result<SkillUpdateCheck, VibeErr
             error: None,
         });
     };
-    check_skill_update_for_origin(&skill_id, &origin, checked_at)
+    check_skill_update_for_origin(skill_id, &origin, checked_at)
+}
+
+/// 将单技能检测结果合并进持久化文件（替换同 skill 的旧记录），
+/// 避免仅 check_all_skill_updates 落盘时单次重检结果丢失
+fn merge_update_check(result: &SkillUpdateCheck) {
+    let Ok(vibe_dir) = vibe_skills_dir() else {
+        return;
+    };
+    let path = vibe_dir.join(UPDATE_CHECKS_FILE);
+    let mut results: Vec<SkillUpdateCheck> = match fs::read_to_string(&path) {
+        Ok(content) => serde_json::from_str(&content).unwrap_or_default(),
+        Err(_) => Vec::new(),
+    };
+    results.retain(|item| item.skill_id != result.skill_id);
+    results.push(result.clone());
+    let Ok(content) = serde_json::to_string(&results) else {
+        return;
+    };
+    let tmp = vibe_dir.join(format!("{}.tmp", UPDATE_CHECKS_FILE));
+    if fs::write(&tmp, &content).is_ok() {
+        let _ = fs::rename(&tmp, &path);
+    }
 }
 
 fn check_skill_update_for_skill(skill: &Skill) -> Result<SkillUpdateCheck, VibeError> {

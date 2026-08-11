@@ -42,6 +42,7 @@ export const useSkillsStore = defineStore("skills", () => {
     error.value = null;
     try {
       skills.value = await invoke<Skill[]>("list_skills");
+      pruneUpdateChecks(new Set(skills.value.map((s) => s.id)));
     } catch (e: unknown) {
       error.value = String(e);
     } finally {
@@ -56,10 +57,35 @@ export const useSkillsStore = defineStore("skills", () => {
       const nextSkills = await invoke<Skill[]>("list_skills");
       if (requestId !== refreshRequestId) return;
       skills.value = nextSkills;
+      pruneUpdateChecks(new Set(skills.value.map((s) => s.id)));
       error.value = null;
     } catch (e: unknown) {
       if (requestId === refreshRequestId) error.value = String(e);
     }
+  }
+
+  // 清理已不存在于技能列表中的更新检测结果（删除/改名/迁移的 skill），
+  // 避免异常徽章统计到"幽灵"条目而筛选列表却为空（刷新一致性）
+  function pruneUpdateChecks(validIds: Set<string>) {
+    const next: Record<string, SkillUpdateCheck> = {};
+    let changed = false;
+    for (const [skillId, check] of Object.entries(updateChecks.value)) {
+      if (validIds.has(skillId)) {
+        next[skillId] = check;
+      } else {
+        changed = true;
+        updateCheckCache.delete(skillId);
+      }
+    }
+    if (changed) updateChecks.value = next;
+  }
+
+  // 清除单个 skill 的检测结果（内存 + TTL 缓存）
+  function clearUpdateCheck(skillId: string) {
+    updateCheckCache.delete(skillId);
+    const next = { ...updateChecks.value };
+    delete next[skillId];
+    updateChecks.value = next;
   }
 
   async function fetchIssues() {
@@ -129,14 +155,19 @@ export const useSkillsStore = defineStore("skills", () => {
     const i = skills.value.findIndex((s) => s.id === skill.id);
     if (i >= 0) skills.value[i] = skill;
     else skills.value.push(skill);
+    // 更新成功后清除旧检测结果：异常徽章立即消失，下次打开详情时重新检测
+    clearUpdateCheck(skillId);
     return skill;
   }
 
   async function updatePluginSkillsFromMarketplace(marketplace: string): Promise<string[]> {
     const updatedIds = await invoke<string[]>("update_plugin_skills_from_marketplace", { marketplace });
-    // 清除已更新 skill 的缓存
+    // 清除已更新 skill 的缓存与检测结果（更新后不再有可用更新）
     for (const id of updatedIds) {
       updateCheckCache.delete(id);
+      const next = { ...updateChecks.value };
+      delete next[id];
+      updateChecks.value = next;
     }
     await refreshSkills();
     return updatedIds;
@@ -212,6 +243,7 @@ export const useSkillsStore = defineStore("skills", () => {
 
   async function deleteSkill(skillId: string) {
     await invoke("delete_library_skill", { skillId });
+    clearUpdateCheck(skillId);
     refreshSkills();
     useAgentsStore().fetchAgents();
   }
