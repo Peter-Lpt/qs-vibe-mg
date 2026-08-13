@@ -5,6 +5,7 @@ import { useAppStore, type Locale, type ThemeMode } from "../../stores/app";
 import { useAgentsStore } from "../../stores/agents";
 import { open } from "@tauri-apps/plugin-dialog";
 import { useToast } from "../../composables/useToast";
+import { useCloseBehavior, CLOSE_BEHAVIORS } from "../../composables/useCloseBehavior";
 import ConfirmDialog from "../common/ConfirmDialog.vue";
 import AgentCard from "./AgentCard.vue";
 
@@ -25,20 +26,8 @@ const locales: { value: Locale; label: string }[] = [
   { value: "zh-TW", label: "繁體中文" },
 ];
 
-const closeBehaviorOptions: { value: string; labelKey: string }[] = [
-  { value: "ask", labelKey: "settings.close_behavior_ask" },
-  { value: "minimize_to_tray", labelKey: "settings.close_behavior_minimize" },
-  { value: "close", labelKey: "settings.close_behavior_close" },
-];
-
-const currentCloseBehavior = ref<string>(
-  localStorage.getItem("vibe-close-behavior") || "ask"
-);
-
-function handleCloseBehaviorChange(behavior: string) {
-  currentCloseBehavior.value = behavior;
-  localStorage.setItem("vibe-close-behavior", behavior);
-}
+// 关闭行为：共享单例状态（见 useCloseBehavior）
+const { closeBehavior, setCloseBehavior } = useCloseBehavior();
 
 const showMigrateConfirm = ref(false);
 const pendingPath = ref("");
@@ -391,15 +380,15 @@ async function handleAutoCheckUpdatesChange(enabled: boolean) {
         <p class="text-[11px] mb-2" style="color: var(--c-text-secondary);">{{ t('settings.close_behavior_hint') }}</p>
         <div class="flex gap-2">
           <button
-            v-for="opt in closeBehaviorOptions"
+            v-for="opt in CLOSE_BEHAVIORS"
             :key="opt.value"
             class="px-3 py-1.5 text-xs rounded-md border cursor-pointer transition-colors"
             :style="{
-              background: currentCloseBehavior === opt.value ? 'var(--c-primary)' : 'var(--c-surface)',
-              color: currentCloseBehavior === opt.value ? 'white' : 'var(--c-text)',
-              borderColor: currentCloseBehavior === opt.value ? 'var(--c-primary)' : 'var(--c-border)',
+              background: closeBehavior === opt.value ? 'var(--c-primary)' : 'var(--c-surface)',
+              color: closeBehavior === opt.value ? 'white' : 'var(--c-text)',
+              borderColor: closeBehavior === opt.value ? 'var(--c-primary)' : 'var(--c-border)',
             }"
-            @click="handleCloseBehaviorChange(opt.value)"
+            @click="setCloseBehavior(opt.value)"
           >
             {{ t(opt.labelKey) }}
           </button>

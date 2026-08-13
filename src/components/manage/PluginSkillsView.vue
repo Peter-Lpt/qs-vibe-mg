@@ -67,11 +67,55 @@ const filteredSkills = computed(() => {
 
 const expandedGroups = ref<Set<string>>(new Set());
 
+// 折叠状态持久化：localStorage 存 JSON 数组（已折叠的分组 key）
+const COLLAPSED_STORAGE_KEY = "vibe-plugin-groups-collapsed";
+
+// 读取持久化的已折叠分组；无持久化数据或数据损坏时返回 null（视为首次使用）
+function loadCollapsedKeys(): string[] | null {
+  try {
+    const raw = localStorage.getItem(COLLAPSED_STORAGE_KEY);
+    if (raw === null) return null;
+    const parsed: unknown = JSON.parse(raw);
+    if (!Array.isArray(parsed)) return null;
+    return parsed.filter((k): k is string => typeof k === "string");
+  } catch {
+    return null;
+  }
+}
+
+// 将当前已折叠的分组 key 写入 localStorage
+function saveCollapsedKeys() {
+  try {
+    const collapsed = pluginGroups.value
+      .map((g) => g.key)
+      .filter((k) => !expandedGroups.value.has(k));
+    localStorage.setItem(COLLAPSED_STORAGE_KEY, JSON.stringify(collapsed));
+  } catch {
+    // 存储不可用时静默忽略
+  }
+}
+
+// 应用折叠状态：有持久化状态时按持久化状态展开；否则默认只展开含已认领或有可用更新技能的分组
+function applyExpansionState() {
+  const groupKeys = pluginGroups.value.map((g) => g.key);
+  const collapsed = loadCollapsedKeys();
+  if (collapsed === null) {
+    expandedGroups.value = new Set(
+      pluginGroups.value
+        .filter((g) => g.skills.some((s) => isAdopted(s) || updateResults.value[s.id]?.available))
+        .map((g) => g.key)
+    );
+    return;
+  }
+  expandedGroups.value = new Set(groupKeys.filter((k) => !collapsed.includes(k)));
+}
+
 function toggleGroup(source: string) {
   const next = new Set(expandedGroups.value);
   if (next.has(source)) next.delete(source);
   else next.add(source);
   expandedGroups.value = next;
+  saveCollapsedKeys();
 }
 
 function isGroupExpanded(source: string): boolean {
@@ -83,10 +127,10 @@ async function fetchPluginSkills() {
   loading.value = true;
   try {
     pluginSkills.value = await skillsStore.fetchPluginSkills();
-    // 默认展开所有分组
-    expandedGroups.value = new Set(pluginGroups.value.map((g) => g.key));
-    // 自动检查已认领 plugin 的更新（使用 TTL 缓存）
+    // 自动检查已认领 plugin 的更新（使用 TTL 缓存），随后应用折叠状态
+    // （先更新后展开：默认策略依赖「是否有可用更新」判定）
     await autoCheckUpdates();
+    applyExpansionState();
   } catch (e: unknown) {
     toast.show(String(e), "error");
   } finally {

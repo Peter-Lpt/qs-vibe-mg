@@ -9,6 +9,7 @@ import { SMART_VIEWS, viewToFilterPreset } from "../../composables/useSmartViews
 import { useBatchActions, type BatchIntent } from "../../composables/useBatchActions";
 import SkillRow from "./SkillRow.vue";
 import IssueRepairPanel, { type RepairGroupId } from "./IssueRepairPanel.vue";
+import BatchResultPanel from "./BatchResultPanel.vue";
 import InstallDialog from "../skills/InstallDialog.vue";
 import SkeletonCard from "../common/SkeletonCard.vue";
 
@@ -88,6 +89,15 @@ const stats = computed(() => {
     issues: issues.length,
   };
 });
+
+// 统计概览条目（可点击跳转对应视图；图标与语义色对齐）
+type StatsKind = "all" | "linked" | "unlinked" | "issues";
+const statsItems = computed<{ key: StatsKind; label: string; value: number; icon: string; color: string }[]>(() => [
+  { key: "all", label: t("sidebar.view_all"), value: stats.value.total, icon: "List", color: "var(--c-text-strong)" },
+  { key: "linked", label: t("sidebar.view_linked"), value: stats.value.linked, icon: "Link2", color: "var(--c-primary)" },
+  { key: "unlinked", label: t("sidebar.view_unlinked"), value: stats.value.unlinked, icon: "CircleDashed", color: "var(--c-text-tertiary)" },
+  { key: "issues", label: t("sidebar.view_attention"), value: stats.value.issues, icon: "TriangleAlert", color: "var(--c-warning)" },
+]);
 
 // 统计卡 → 视图/筛选快捷入口
 function goToStats(kind: "all" | "linked" | "unlinked" | "issues") {
@@ -173,6 +183,7 @@ const userScopes = computed(() =>
 );
 const userFilterCount = computed(
   () =>
+    Number(props.view !== "all") +
     Number(Boolean(filterModel.query.value.trim())) +
     filterModel.issues.value.size +
     userScopes.value.length +
@@ -224,6 +235,10 @@ const tokens = computed<Token[]>(() => {
 function clearUserFilters() {
   filterModel.clearFilters();
   applyViewPreset(props.view);
+  // 非「全部」视图时连同视图条件一起清除（回到全部视图），保持「清除」语义完整
+  if (props.view !== "all") {
+    appStore.setActiveView("all");
+  }
   selectionModel.clearSelection();
   expandedSkillId.value = null;
 }
@@ -328,6 +343,7 @@ function handleKeydown(event: KeyboardEvent) {
     searchInput.value?.focus();
   }
   if (event.key === "Escape") {
+    if (expandedSkillId.value) { expandedSkillId.value = null; return; }
     if (sortMenuOpen.value) { sortMenuOpen.value = false; return; }
     if (batchShowConfirm.value) { batchShowConfirm.value = false; return; }
   }
@@ -375,47 +391,28 @@ defineExpose({
 
 <template>
   <div class="space-y-4">
-    <!-- 顶部统计概览（可点击跳转对应视图/筛选） -->
-    <section class="workspace-panel !p-3">
-      <div class="stats-overview">
-        <button type="button" class="stats-overview__item" @click="goToStats('all')">
-          <span class="stats-overview__value">{{ stats.total }}</span>
-          <span class="stats-overview__label">{{ t("sidebar.view_all") }}</span>
-        </button>
-        <div class="stats-overview__divider" />
-        <button type="button" class="stats-overview__item" @click="goToStats('linked')">
-          <span class="stats-overview__value stats-overview__value--linked">{{ stats.linked }}</span>
-          <span class="stats-overview__label">{{ t("sidebar.view_linked") }}</span>
-        </button>
-        <div class="stats-overview__divider" />
-        <button type="button" class="stats-overview__item" @click="goToStats('unlinked')">
-          <span class="stats-overview__value stats-overview__value--unlinked">{{ stats.unlinked }}</span>
-          <span class="stats-overview__label">{{ t("sidebar.view_unlinked") }}</span>
-        </button>
-        <div class="stats-overview__divider" />
-        <button type="button" class="stats-overview__item" @click="goToStats('issues')">
-          <span class="stats-overview__value stats-overview__value--issues">{{ stats.issues }}</span>
-          <span class="stats-overview__label">{{ t("sidebar.view_attention") }}</span>
-        </button>
-      </div>
-    </section>
+    <!-- 顶部工作台：统计概览 + 工具栏合并为单面板 -->
+    <section class="workspace-panel !p-3 space-y-2.5">
+      <!-- 行 1：统计（可点击跳转视图/筛选）+ 操作按钮 -->
+      <div class="flex flex-wrap items-center gap-3">
+        <div class="stats-overview min-w-0 flex-1">
+          <button
+            v-for="item in statsItems"
+            :key="item.key"
+            type="button"
+            class="stats-overview__item"
+            :class="{ 'stats-overview__item--active': props.view === item.key }"
+            @click="goToStats(item.key)"
+          >
+            <span class="stats-overview__value num" :style="{ color: item.color }">{{ item.value }}</span>
+            <span class="stats-overview__label">
+              <component :is="item.icon" :size="11" class="mr-1 -mt-0.5 align-middle" :style="{ color: item.color }" />
+              {{ item.label }}
+            </span>
+          </button>
+        </div>
 
-    <!-- 工具栏 -->
-    <section class="workspace-panel !p-3">
-      <div class="flex flex-wrap items-center gap-2">
-        <h2 class="text-sm font-semibold" style="color: var(--c-text-strong);">
-          {{ viewTitle }}
-        </h2>
-        <span
-          class="rounded-full px-2 py-0.5 text-xs"
-          style="background: var(--c-primary-light); color: var(--c-primary);"
-        >
-          {{ displaySkills.length }}/{{ totalSkills }}
-        </span>
-        <span class="hidden text-[11px] lg:inline" style="color: var(--c-text-secondary);">
-          {{ t("manage.workspace_hint") }}
-        </span>
-        <div class="action-toolbar ml-auto">
+        <div class="action-toolbar shrink-0">
           <button
             class="action-toolbar-icon disabled:opacity-50 disabled:cursor-not-allowed"
             :title="t('manage.refresh')"
@@ -433,7 +430,7 @@ defineExpose({
             <CloudDownload :size="15" :class="{ 'animate-spin': checkingUpdates }" />
             <span
               v-if="availableUpdateCount > 0"
-              class="absolute -right-1 -top-1 min-w-3.5 rounded-full px-1 text-[9px] leading-3.5"
+              class="absolute -right-1 -top-1 min-w-3.5 rounded-full px-1 text-[10px] leading-3.5 num"
               style="background: var(--c-warning); color: white;"
             >{{ availableUpdateCount }}</span>
           </button>
@@ -446,7 +443,7 @@ defineExpose({
           >
             <TriangleAlert :size="15" style="color: var(--c-danger);" />
             <span
-              class="absolute -right-1 -top-1 min-w-3.5 rounded-full px-1 text-[9px] leading-3.5"
+              class="absolute -right-1 -top-1 min-w-3.5 rounded-full px-1 text-[10px] leading-3.5 num"
               style="background: var(--c-danger); color: white;"
             >{{ skillsStore.updateErrorCount }}</span>
           </button>
@@ -457,84 +454,102 @@ defineExpose({
         </div>
       </div>
 
-      <div class="manage-filter-toolbar mt-2.5">
-        <div class="relative min-w-0 flex-1">
-          <Search
-            :size="14"
-            class="pointer-events-none absolute left-3 top-1/2 -translate-y-1/2"
-            style="color: var(--c-text-secondary);"
-          />
-          <input
-            ref="searchInput"
-            v-model="filterModel.query.value"
-            :placeholder="t('skills.search') + ' (Ctrl+K)'"
-            class="toolbar-control w-full rounded-md py-2 pl-9 pr-9 text-xs outline-none transition-colors"
-          />
-          <button
-            v-if="filterModel.query.value"
-            type="button"
-            class="absolute right-2 top-1/2 inline-flex -translate-y-1/2 items-center justify-center rounded-full p-1"
-            style="color: var(--c-text-secondary);"
-            :aria-label="t('manage.clear_query')"
-            @click="filterModel.clearQuery"
+      <!-- 行 2：标题 + 搜索/排序/清除 -->
+      <div class="flex flex-wrap items-center gap-2">
+        <div class="flex items-center gap-2 shrink-0">
+          <h2 class="text-sm font-semibold" style="color: var(--c-text-strong);">
+            {{ viewTitle }}
+          </h2>
+          <span
+            class="num rounded-full px-2 py-0.5 text-xs"
+            style="background: var(--c-primary-light); color: var(--c-primary);"
           >
-            <X :size="13" />
-          </button>
+            {{ displaySkills.length }}/{{ totalSkills }}
+          </span>
+          <span class="hidden text-[11px] lg:inline" style="color: var(--c-text-secondary);">
+            {{ t("manage.workspace_hint") }}
+          </span>
         </div>
 
-        <div ref="sortMenuRef" class="relative shrink-0" style="min-width: 118px;">
-          <button
-            class="toolbar-control inline-flex w-full items-center justify-between gap-2 rounded-md px-3 py-2 text-[11px] outline-none transition-colors"
-            :class="{ 'border-[var(--c-primary)]': sortMenuOpen }"
-            type="button"
-            aria-haspopup="listbox"
-            :aria-expanded="sortMenuOpen"
-            :aria-label="t('manage.sort_label')"
-            @click.stop="sortMenuOpen = !sortMenuOpen"
-          >
-            <span class="truncate">{{ currentSortLabel }}</span>
-            <ChevronDown
-              :size="13"
-              class="shrink-0 transition-transform"
-              :style="{ transform: sortMenuOpen ? 'rotate(180deg)' : 'rotate(0deg)' }"
+        <div class="manage-filter-toolbar min-w-0 flex-1">
+          <div class="relative min-w-0 flex-1">
+            <Search
+              :size="14"
+              class="pointer-events-none absolute left-3 top-1/2 -translate-y-1/2"
+              style="color: var(--c-text-secondary);"
             />
-          </button>
-          <div
-            v-if="sortMenuOpen"
-            class="absolute left-0 top-full z-20 mt-1 w-full min-w-[138px] rounded-lg border p-1 shadow-lg"
-            style="background: var(--c-surface-raised); border-color: var(--c-border);"
-            role="listbox"
-          >
+            <input
+              ref="searchInput"
+              v-model="filterModel.query.value"
+              :placeholder="t('skills.search') + ' (Ctrl+K)'"
+              class="toolbar-control w-full rounded-md py-2 pl-9 pr-9 text-xs outline-none transition-colors"
+            />
             <button
-              v-for="option in sortOptions"
-              :key="option.value"
-              class="flex w-full items-center justify-between rounded-md px-2.5 py-2 text-left text-[11px] transition-colors hover:bg-[var(--c-surface-hover)]"
-              :style="{ color: option.value === filterModel.sort.value ? 'var(--c-primary)' : 'var(--c-text)' }"
+              v-if="filterModel.query.value"
               type="button"
-              role="option"
-              :aria-selected="option.value === filterModel.sort.value"
-              @click="chooseSort(option.value as 'status' | 'updated' | 'name' | 'linked_agents')"
+              class="absolute right-2 top-1/2 inline-flex -translate-y-1/2 items-center justify-center rounded-full p-1"
+              style="color: var(--c-text-secondary);"
+              :aria-label="t('manage.clear_query')"
+              @click="filterModel.clearQuery"
             >
-              <span>{{ option.label }}</span>
-              <Check v-if="option.value === filterModel.sort.value" :size="13" />
+              <X :size="13" />
             </button>
           </div>
-        </div>
 
-        <button
-          class="manage-filter-clear"
-          :class="{ 'manage-filter-clear-active': hasUserFilters }"
-          :disabled="!hasUserFilters"
-          type="button"
-          @click="clearUserFilters"
-        >
-          <X :size="13" />
-          {{ t("manage.clear_filters") }}
-        </button>
+          <div ref="sortMenuRef" class="relative shrink-0" style="min-width: 118px;">
+            <button
+              class="toolbar-control inline-flex w-full items-center justify-between gap-2 rounded-md px-3 py-2 text-[11px] outline-none transition-colors"
+              :class="{ 'border-[var(--c-primary)]': sortMenuOpen }"
+              type="button"
+              aria-haspopup="listbox"
+              :aria-expanded="sortMenuOpen"
+              :aria-label="t('manage.sort_label')"
+              @click.stop="sortMenuOpen = !sortMenuOpen"
+            >
+              <span class="truncate">{{ currentSortLabel }}</span>
+              <ChevronDown
+                :size="13"
+                class="shrink-0 transition-transform"
+                :style="{ transform: sortMenuOpen ? 'rotate(180deg)' : 'rotate(0deg)' }"
+              />
+            </button>
+            <div
+              v-if="sortMenuOpen"
+              class="absolute left-0 top-full z-20 mt-1 w-full min-w-[138px] rounded-lg border p-1 shadow-lg"
+              style="background: var(--c-surface-raised); border-color: var(--c-border);"
+              role="listbox"
+            >
+              <button
+                v-for="option in sortOptions"
+                :key="option.value"
+                class="flex w-full items-center justify-between rounded-md px-2.5 py-2 text-left text-[11px] transition-colors hover:bg-[var(--c-surface-hover)]"
+                :style="{ color: option.value === filterModel.sort.value ? 'var(--c-primary)' : 'var(--c-text)' }"
+                type="button"
+                role="option"
+                :aria-selected="option.value === filterModel.sort.value"
+                @click="chooseSort(option.value as 'status' | 'updated' | 'name' | 'linked_agents')"
+              >
+                <span>{{ option.label }}</span>
+                <Check v-if="option.value === filterModel.sort.value" :size="13" />
+              </button>
+            </div>
+          </div>
+
+          <button
+            class="manage-filter-clear"
+            :class="{ 'manage-filter-clear-active': hasUserFilters }"
+            :disabled="!hasUserFilters"
+            type="button"
+            @click="clearUserFilters"
+          >
+            <X :size="13" />
+            {{ t("manage.clear_filters") }}
+          </button>
+        </div>
       </div>
 
       <!-- 已启用条件 Token -->
-      <div v-if="tokens.length > 0" class="manage-active-filter-row mt-2">
+      <div v-if="tokens.length > 0" class="manage-active-filter-row">
         <span class="manage-active-filter-label">{{ t("manage.filter_active_summary") }}</span>
         <button
           v-for="token in tokens"
@@ -628,7 +643,7 @@ defineExpose({
       </div>
 
       <!-- 技能列表 -->
-      <div class="space-y-2">
+      <TransitionGroup name="list" tag="div" class="space-y-2">
         <SkillRow
           v-for="skill in displaySkills"
           :key="skill.id"
@@ -640,7 +655,7 @@ defineExpose({
           @toggle:select="toggleSkillSelect"
           @update:expanded="expandedSkillId = $event ? skill.id : null"
         />
-      </div>
+      </TransitionGroup>
 
       <!-- 浮动批量操作条（sticky 底部） -->
       <div
@@ -792,83 +807,25 @@ defineExpose({
             {{ t("common.cancel") }}
           </button>
           <button
-            class="rounded-md px-4 py-1.5 text-[11px] font-medium cursor-pointer disabled:opacity-50"
+            class="inline-flex items-center gap-1.5 rounded-md px-4 py-1.5 text-[11px] font-medium cursor-pointer disabled:opacity-50"
             style="background: var(--c-primary); color: white;"
             :disabled="batchOperating"
             @click="onBatchConfirm"
           >
-            {{ batchOperating ? "..." : t("manage.batch_panel_execute") }}
+            <Loader2 v-if="batchOperating" :size="13" class="animate-spin" />
+            {{ t("manage.batch_panel_execute") }}
           </button>
         </div>
       </div>
     </div>
   </Teleport>
 
-  <!-- 批量结果弹窗 -->
-  <Teleport to="body">
-    <div
-      v-if="batchShowResult && batchResult"
-      class="modal-backdrop fixed inset-0 z-50 flex items-center justify-center p-4"
-      @click.self="closeBatchResult"
-    >
-      <div class="modal-shell flex w-full max-w-lg flex-col" style="max-height: 80vh;">
-        <div class="modal-header shrink-0">
-          <h3 class="text-sm font-semibold" style="color: var(--c-text);">
-            {{ t("batch.result_title") }}
-          </h3>
-          <button
-            class="inline-flex h-7 w-7 cursor-pointer items-center justify-center rounded-md"
-            style="color: var(--c-text-secondary);"
-            type="button"
-            @click="closeBatchResult"
-          >
-            &times;
-          </button>
-        </div>
-        <div class="min-h-0 flex-1 overflow-y-auto p-4 space-y-3">
-          <div class="flex items-center gap-3 text-xs">
-            <span class="rounded-full px-1.5 py-0.5 text-[10px]" style="background: var(--c-success-light, rgba(34,197,94,0.15)); color: var(--c-success);">
-              {{ batchResult.success }} {{ t("batch.result_success") }}
-            </span>
-            <span v-if="batchResult.errors > 0" class="rounded-full px-1.5 py-0.5 text-[10px]" style="background: var(--c-danger-light, rgba(239,68,68,0.15)); color: var(--c-danger);">
-              {{ batchResult.errors }} {{ t("batch.result_error") }}
-            </span>
-          </div>
-          <div class="rounded border text-[11px] overflow-hidden" style="border-color: var(--c-border);">
-            <div class="max-h-64 overflow-y-auto">
-              <div
-                v-for="(detail, i) in batchResult.details.slice(0, 100)"
-                :key="i"
-                class="flex items-center gap-2 px-3 py-1.5"
-                :style="{
-                  background: i % 2 ? 'var(--c-surface)' : 'transparent',
-                  color: detail.status === 'success' ? 'var(--c-text)' : 'var(--c-danger)',
-                }"
-              >
-                <span class="shrink-0 w-3">{{ detail.status === "success" ? "✓" : "✗" }}</span>
-                <span class="truncate flex-1">{{ detail.skillName }}</span>
-                <span style="color: var(--c-text-tertiary);">→</span>
-                <span class="truncate" style="color: var(--c-text-secondary);">{{ detail.agentName }}</span>
-                <span v-if="detail.message" class="truncate text-[10px] max-w-[120px]" :title="detail.message">({{ detail.message }})</span>
-              </div>
-              <div v-if="batchResult.details.length > 100" class="px-3 py-1.5 text-[10px]" style="color: var(--c-text-tertiary);">
-                ... {{ batchResult.details.length - 100 }} {{ t("manage.batch_detail_more") }}
-              </div>
-            </div>
-          </div>
-        </div>
-        <div class="flex shrink-0 items-center justify-end border-t px-4 py-2.5" style="border-color: var(--c-border);">
-          <button
-            class="rounded-md px-4 py-1.5 text-[11px] font-medium cursor-pointer"
-            style="background: var(--c-primary); color: white;"
-            @click="closeBatchResult"
-          >
-            {{ t("common.confirm") }}
-          </button>
-        </div>
-      </div>
-    </div>
-  </Teleport>
+  <!-- 批量结果弹窗（复用 BatchResultPanel） -->
+  <BatchResultPanel
+    v-if="batchShowResult"
+    :result="batchResult"
+    @close="closeBatchResult"
+  />
 
   <InstallDialog v-if="showInstall" @close="showInstall = false" />
 
@@ -896,8 +853,8 @@ defineExpose({
 <style scoped>
 .stats-overview {
   display: flex;
-  align-items: center;
-  gap: 0;
+  align-items: stretch;
+  gap: 8px;
 }
 
 .stats-overview__item {
@@ -905,16 +862,24 @@ defineExpose({
   display: flex;
   flex-direction: column;
   align-items: center;
-  gap: 2px;
+  justify-content: center;
+  gap: 4px;
+  min-height: 54px;
   cursor: pointer;
   background: none;
-  border: none;
-  padding: 0;
-  transition: opacity 0.15s ease;
+  border: 1px solid transparent;
+  padding: 4px 0;
+  border-radius: var(--radius-md);
+  transition: background 0.15s ease, border-color 0.15s ease;
 }
 
 .stats-overview__item:hover {
-  opacity: 0.7;
+  background: var(--c-surface-hover);
+}
+
+.stats-overview__item--active {
+  border-color: color-mix(in srgb, var(--c-primary) 26%, var(--c-border));
+  background: var(--c-primary-light);
 }
 
 .stats-overview__value {
@@ -924,28 +889,11 @@ defineExpose({
   color: var(--c-text-strong);
 }
 
-.stats-overview__value--linked {
-  color: var(--c-primary);
-}
-
-.stats-overview__value--unlinked {
-  color: var(--c-text-tertiary);
-}
-
-.stats-overview__value--issues {
-  color: var(--c-warning, #f59e0b);
-}
-
 .stats-overview__label {
+  display: inline-flex;
+  align-items: center;
   font-size: 10px;
   color: var(--c-text-tertiary);
   white-space: nowrap;
-}
-
-.stats-overview__divider {
-  width: 1px;
-  height: 28px;
-  background: var(--c-border);
-  flex-shrink: 0;
 }
 </style>

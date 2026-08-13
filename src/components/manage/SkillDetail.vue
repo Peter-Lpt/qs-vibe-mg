@@ -147,6 +147,10 @@ watch(() => props.skill.id, () => {
   showMarkdownPreview.value = false;
   markdownPreviewContent.value = "";
   markdownPreviewError.value = "";
+  // 抽屉内组件实例常驻：切换技能时重置依赖技能的状态，避免残留
+  loadConflictSources();
+  selectedAgents.value.clear();
+  showBatchMenu.value = false;
   checkForUpdate();
 });
 
@@ -465,6 +469,13 @@ function shortHash(source: SkillSource): string {
   return source.content_hash ? source.content_hash.slice(0, 8) : "—";
 }
 
+function sourceIconStyle(row: { dangling: boolean; kind: string; source: SkillSource }): Record<string, string> {
+  if (row.dangling) return { background: "var(--c-danger-light)", color: "var(--c-danger)" };
+  if (row.source.is_symlink) return { background: "var(--c-primary-light)", color: "var(--c-primary)" };
+  if (row.kind === "project") return { background: "var(--c-info-light)", color: "var(--c-info)" };
+  return { background: "var(--c-surface-hover)", color: "var(--c-text-secondary)" };
+}
+
 function sourceKindLabel(kind: string): string {
   if (kind === "library") return t("manage.source_kind_library");
   if (kind === "marketplace") return t("manage.source_kind_marketplace");
@@ -755,148 +766,148 @@ function getAgentNameFromPath(path: string): string {
 </script>
 
 <template>
-  <div class="px-3 pb-3">
-    <div class="mb-3 rounded-md border p-2" style="background: var(--c-bg); border-color: var(--c-border);">
-          <div class="text-[10px] font-medium uppercase tracking-wide mb-1.5" style="color: var(--c-text-secondary);">
-        <div class="flex items-center justify-between gap-2">
-          <span>{{ t("manage.sources_title") }}</span>
-          <button
-            v-if="props.skill.sources.some((source) => canUpdateSource(source))"
-            class="inline-flex items-center gap-1 rounded px-2 py-1 text-[10px] normal-case cursor-pointer"
-            :disabled="checkingUpdate || updatingSkill"
-            style="background: var(--c-primary-light); color: var(--c-primary);"
-            :title="updateCheck?.error || t('manage.check_skill_update')"
-            @click="checkForUpdate(true)"
-          >
-            <CloudDownload :size="11" :class="{ 'animate-spin': checkingUpdate }" />
-            {{ updateCheck?.available ? t('manage.skill_update_available') : t('manage.check_skill_update') }}
-          </button>
+  <div class="pb-1">
+    <div class="mb-3 overflow-hidden rounded-lg border" style="background: var(--c-surface); border-color: var(--c-border);">
+      <div class="flex items-center justify-between gap-2 border-b px-3 py-2" style="border-color: var(--c-border-subtle); background: color-mix(in srgb, var(--c-surface) 84%, var(--c-bg));">
+        <div class="flex items-center gap-1.5 text-[11px] font-semibold" style="color: var(--c-text);">
+          <Box :size="13" />
+          {{ t("manage.sources_title") }}
         </div>
+        <button
+          v-if="props.skill.sources.some((source) => canUpdateSource(source))"
+          class="inline-flex items-center gap-1 rounded-md px-2 py-1 text-[11px] normal-case cursor-pointer transition-colors"
+          :disabled="checkingUpdate || updatingSkill"
+          style="background: var(--c-primary-light); color: var(--c-primary);"
+          :title="updateCheck?.error || t('manage.check_skill_update')"
+          @click="checkForUpdate(true)"
+        >
+          <CloudDownload :size="11" :class="{ 'animate-spin': checkingUpdate }" />
+          {{ updateCheck?.available ? t('manage.skill_update_available') : t('manage.check_skill_update') }}
+        </button>
       </div>
-      <div class="space-y-1">
+      <div class="divide-y" style="border-color: var(--c-border-subtle);">
         <div
           v-for="row in sourceRows"
           :key="row.source.path"
-          class="flex items-center gap-2 rounded px-2 py-1"
-          style="background: var(--c-surface);"
+          class="group flex items-center gap-2.5 px-3 py-2 transition-colors hover:bg-[var(--c-surface-hover)]"
+          :title="row.originTitle || undefined"
         >
-          <component :is="row.source.is_symlink ? 'Link2' : row.kind === 'project' ? 'FileBox' : 'Folder'" :size="13" style="color: var(--c-text-secondary);" />
-          <span class="text-[10px] font-medium shrink-0" style="color: var(--c-text);">
-            {{ row.label }}
-          </span>
-          <span class="text-[9px] px-1.5 py-0.5 rounded shrink-0" style="background: var(--c-surface-hover); color: var(--c-text-secondary);">
-            {{ sourceKindLabel(row.kind) }}
-          </span>
           <span
-            v-if="row.hasKnownMethod"
-            class="text-[9px] px-1.5 py-0.5 rounded shrink-0"
-            style="background: var(--c-primary-light); color: var(--c-primary);"
-            :title="row.originTitle || row.methodLabel"
+            class="flex h-7 w-7 shrink-0 items-center justify-center rounded-md"
+            :style="sourceIconStyle(row)"
           >
-            {{ row.methodLabel }}
+            <component :is="row.source.is_symlink ? 'Link2' : row.kind === 'project' ? 'FileBox' : 'Folder'" :size="13" />
           </span>
-          <span
-            v-if="row.isLatest"
-            class="text-[9px] px-1.5 py-0.5 rounded shrink-0"
-            style="background: var(--c-primary-light); color: var(--c-primary);"
-            :title="row.modifiedAtLabel"
-          >
-            {{ t("manage.source_latest") }}
+          <span class="min-w-0 flex-1">
+            <span class="flex flex-wrap items-center gap-1.5">
+              <span class="text-[11px] font-medium" style="color: var(--c-text);">{{ row.label }}</span>
+              <span class="text-[10px] px-1.5 py-0.5 rounded shrink-0" style="background: var(--c-surface-hover); color: var(--c-text-secondary);">
+                {{ sourceKindLabel(row.kind) }}
+              </span>
+              <span
+                v-if="row.hasKnownMethod"
+                class="text-[10px] px-1.5 py-0.5 rounded shrink-0"
+                style="background: var(--c-primary-light); color: var(--c-primary);"
+              >
+                {{ row.methodLabel }}
+              </span>
+              <span
+                v-if="row.relation !== 'unknown'"
+                class="text-[10px] px-1.5 py-0.5 rounded shrink-0"
+                :style="row.relation === 'same'
+                  ? 'background: var(--c-success-light); color: var(--c-success);'
+                  : 'background: var(--c-warning-light); color: var(--c-warning);'"
+                :title="t('manage.source_same_count', { count: row.sameCount })"
+              >
+                {{ t(row.relation === "same" ? "manage.source_content_same" : "manage.source_content_different") }}
+              </span>
+              <span
+                v-if="row.isLatest"
+                class="text-[10px] px-1.5 py-0.5 rounded shrink-0"
+                style="background: var(--c-primary-light); color: var(--c-primary);"
+                :title="row.modifiedAtLabel"
+              >
+                {{ t("manage.source_latest") }}
+              </span>
+              <span
+                v-if="row.source.from === 'vibe-lib' && updateCheck?.available"
+                class="text-[10px] px-1.5 py-0.5 rounded shrink-0"
+                style="background: var(--c-warning-light); color: var(--c-warning);"
+              >
+                {{ t('manage.skill_update_available') }}
+              </span>
+            </span>
+            <span class="path-label block truncate" :title="displayPath(row.source.path)">
+              {{ displayPath(row.source.path) }}
+            </span>
           </span>
-          <span
-            v-if="row.relation !== 'unknown'"
-            class="text-[9px] px-1.5 py-0.5 rounded shrink-0"
-            :style="row.relation === 'same'
-              ? 'background: var(--c-success-light); color: var(--c-success);'
-              : 'background: var(--c-warning-light); color: var(--c-warning);'"
-            :title="t('manage.source_same_count', { count: row.sameCount })"
-          >
-            {{ t(row.relation === "same" ? "manage.source_content_same" : "manage.source_content_different") }}
+          <span class="ml-auto flex shrink-0 items-center gap-0.5 opacity-70 transition-opacity group-hover:opacity-100">
+            <button
+              v-if="row.canUpdate"
+              class="src-action"
+              style="color: var(--c-primary);"
+              :disabled="updatingSkill"
+              :title="updatingSkill ? t('manage.updating_skill') : t('manage.update_skill')"
+              @click.stop="handleUpdateSkill"
+            >
+              <RefreshCw :size="12" :class="{ 'animate-spin': updatingSkill }" />
+            </button>
+            <button
+              v-if="row.dangling && !isProjectSource(row.source)"
+              class="src-action"
+              style="color: var(--c-danger);"
+              :disabled="cleaningDanglingPath === row.source.path"
+              :title="t('manage.btn_clean')"
+              @click.stop="cleanDanglingSource(row.source)"
+            >
+              <Link2Off v-if="cleaningDanglingPath !== row.source.path" :size="12" />
+              <RefreshCw v-else :size="12" class="animate-spin" />
+            </button>
+            <button
+              v-if="row.canDetachKeepLocalCopy"
+              class="src-action"
+              style="color: var(--c-primary);"
+              :disabled="detachingPath === row.source.path"
+              :title="t('manage.detach_keep_local_copy')"
+              @click.stop="detachKeepLocalCopy(row.source)"
+            >
+              <RefreshCw v-if="detachingPath === row.source.path" :size="12" class="animate-spin" />
+              <CopyPlus v-else :size="12" />
+            </button>
+            <button
+              class="src-action"
+              style="color: var(--c-text-secondary);"
+              :title="t('manage.reveal')"
+              @click.stop="actions.reveal({ path: resolveRevealPath(row.source, row.agent) })"
+            >
+              <FolderOpen :size="12" />
+            </button>
+            <button
+              v-if="canDeleteAgentSource(row.source)"
+              class="src-action"
+              style="color: var(--c-danger);"
+              :disabled="deletingAgentPath === row.source.path"
+              :title="t('manage.action_delete')"
+              @click.stop="requestDeleteAgentSource(row.source)"
+            >
+              <RefreshCw v-if="deletingAgentPath === row.source.path" :size="12" class="animate-spin" />
+              <Trash2 v-else :size="12" />
+            </button>
+            <button
+              v-if="isProjectSource(row.source)"
+              class="src-action"
+              style="color: var(--c-danger);"
+              :disabled="deletingProjectPath === row.source.path"
+              :title="t('manage.action_delete')"
+              @click.stop="requestDeleteProjectSource(row.source)"
+            >
+              <RefreshCw v-if="deletingProjectPath === row.source.path" :size="12" class="animate-spin" />
+              <Trash2 v-else :size="12" />
+            </button>
+            <button class="src-action" style="color: var(--c-text-secondary);" :title="t('manage.copy_path')" @click.stop="actions.copyPath(row.source)">
+              <Copy :size="12" />
+            </button>
           </span>
-          <span class="path-label truncate min-w-0 flex-1" :title="displayPath(row.source.path)">
-            {{ displayPath(row.source.path) }}
-          </span>
-          <span class="text-[9px] shrink-0" style="color: var(--c-text-secondary);">
-            {{ shortHash(row.source) }}
-          </span>
-          <span v-if="row.hasKnownConfidence" class="text-[9px] shrink-0" style="color: var(--c-text-secondary);" :title="row.originTitle || row.confidence">
-            {{ row.confidence }}
-          </span>
-          <span v-if="row.hasKnownUpdate" class="text-[9px] shrink-0" style="color: var(--c-text-secondary);" :title="t('manage.source_update_hint')">
-            {{ row.updateLabel }}
-          </span>
-          <span
-            v-if="row.source.from === 'vibe-lib' && updateCheck?.available"
-            class="text-[9px] px-1.5 py-0.5 rounded shrink-0"
-            style="background: var(--c-warning-light); color: var(--c-warning);"
-          >
-            {{ t('manage.skill_update_available') }}
-          </span>
-          <button
-            v-if="row.canUpdate"
-            class="w-5 h-5 inline-flex items-center justify-center rounded cursor-pointer"
-            style="color: var(--c-primary);"
-            :disabled="updatingSkill"
-            :title="updatingSkill ? t('manage.updating_skill') : t('manage.update_skill')"
-            @click.stop="handleUpdateSkill"
-          >
-            <RefreshCw :size="12" :class="{ 'animate-spin': updatingSkill }" />
-          </button>
-          <button
-            v-if="row.dangling && !isProjectSource(row.source)"
-            class="w-5 h-5 inline-flex items-center justify-center rounded cursor-pointer"
-            style="color: var(--c-danger);"
-            :disabled="cleaningDanglingPath === row.source.path"
-            :title="t('manage.btn_clean')"
-            @click.stop="cleanDanglingSource(row.source)"
-          >
-            <Link2Off v-if="cleaningDanglingPath !== row.source.path" :size="12" />
-            <RefreshCw v-else :size="12" class="animate-spin" />
-          </button>
-          <button
-            v-if="row.canDetachKeepLocalCopy"
-            class="w-5 h-5 inline-flex items-center justify-center rounded cursor-pointer"
-            style="color: var(--c-primary);"
-            :disabled="detachingPath === row.source.path"
-            :title="t('manage.detach_keep_local_copy')"
-            @click.stop="detachKeepLocalCopy(row.source)"
-          >
-            <RefreshCw v-if="detachingPath === row.source.path" :size="12" class="animate-spin" />
-            <CopyPlus v-else :size="12" />
-          </button>
-          <button
-            class="w-5 h-5 inline-flex items-center justify-center rounded cursor-pointer"
-            style="color: var(--c-text-secondary);"
-            :title="t('manage.reveal')"
-            @click.stop="actions.reveal({ path: resolveRevealPath(row.source, row.agent) })"
-          >
-            <FolderOpen :size="12" />
-          </button>
-          <button
-            v-if="canDeleteAgentSource(row.source)"
-            class="w-5 h-5 inline-flex items-center justify-center rounded cursor-pointer"
-            style="color: var(--c-danger);"
-            :disabled="deletingAgentPath === row.source.path"
-            :title="t('manage.action_delete')"
-            @click.stop="requestDeleteAgentSource(row.source)"
-          >
-            <RefreshCw v-if="deletingAgentPath === row.source.path" :size="12" class="animate-spin" />
-            <Trash2 v-else :size="12" />
-          </button>
-          <button
-            v-if="isProjectSource(row.source)"
-            class="w-5 h-5 inline-flex items-center justify-center rounded cursor-pointer"
-            style="color: var(--c-danger);"
-            :disabled="deletingProjectPath === row.source.path"
-            :title="t('manage.action_delete')"
-            @click.stop="requestDeleteProjectSource(row.source)"
-          >
-            <RefreshCw v-if="deletingProjectPath === row.source.path" :size="12" class="animate-spin" />
-            <Trash2 v-else :size="12" />
-          </button>
-          <button class="w-5 h-5 inline-flex items-center justify-center rounded cursor-pointer" style="color: var(--c-text-secondary);" :title="t('manage.copy_path')" @click.stop="actions.copyPath(row.source)">
-            <Copy :size="12" />
-          </button>
         </div>
       </div>
     </div>
@@ -931,13 +942,13 @@ function getAgentNameFromPath(path: string): string {
     </div>
     <div v-if="skill.has_conflict" class="mb-3">
       <div class="flex items-center justify-between gap-2 mb-2">
-        <div class="text-[10px] font-medium uppercase tracking-wide" style="color: var(--c-warning);">
+        <div class="text-[11px] font-medium uppercase tracking-wide" style="color: var(--c-warning);">
           {{ t("manage.conflict_resolution") }}
         </div>
         <div class="flex items-center gap-2 shrink-0">
           <button
             v-if="vibeSource"
-            class="text-[10px] px-2 py-1 rounded cursor-pointer transition-colors"
+            class="text-[11px] px-2 py-1 rounded cursor-pointer transition-colors"
             :disabled="resolvingPlan"
             style="background: var(--c-surface); border: 1px solid var(--c-primary); color: var(--c-primary);"
             @click.stop="alignAllToLibrary"
@@ -946,7 +957,7 @@ function getAgentNameFromPath(path: string): string {
           </button>
           <button
             v-if="!isSingleAgentPathConflict"
-            class="text-[10px] px-2 py-1 rounded cursor-pointer transition-colors"
+            class="text-[11px] px-2 py-1 rounded cursor-pointer transition-colors"
             :disabled="!selectedConflictSource || resolvingPlan"
             style="background: var(--c-primary); color: white;"
             @click.stop="executeConflictResolution"
@@ -979,10 +990,10 @@ function getAgentNameFromPath(path: string): string {
               <div class="min-w-0">
                 <div class="text-[11px] font-medium truncate" style="color: var(--c-text);">
                   {{ sourceLabel(it.source) }}
-                  <span v-if="it.source.from === 'vibe-lib'" class="ml-1 text-[9px]" style="color: var(--c-primary);">
+                  <span v-if="it.source.from === 'vibe-lib'" class="ml-1 text-[10px]" style="color: var(--c-primary);">
                     {{ t("manage.current_library_version") }}
                   </span>
-                  <span v-if="it.source.path === latestSourcePath" class="ml-1 text-[9px]" style="color: var(--c-primary);">
+                  <span v-if="it.source.path === latestSourcePath" class="ml-1 text-[10px]" style="color: var(--c-primary);">
                     {{ t("manage.source_latest") }}
                   </span>
                 </div>
@@ -991,11 +1002,11 @@ function getAgentNameFromPath(path: string): string {
                 </div>
               </div>
             </div>
-            <span class="text-[10px] shrink-0" style="color: var(--c-text-secondary);">
+            <span class="text-[11px] shrink-0" style="color: var(--c-text-secondary);">
               {{ shortHash(it.source) }}
             </span>
           </div>
-          <div v-if="it.loading" class="text-[10px]" style="color: var(--c-text-secondary);">
+          <div v-if="it.loading" class="text-[11px]" style="color: var(--c-text-secondary);">
             {{ t("app.loading") }}
           </div>
           <div
@@ -1004,7 +1015,7 @@ function getAgentNameFromPath(path: string): string {
             style="background: var(--c-surface); border-color: var(--c-border);"
             v-html="it.content"
           />
-          <div v-else class="text-[10px]" style="color: var(--c-text-secondary);">—</div>
+          <div v-else class="text-[11px]" style="color: var(--c-text-secondary);">—</div>
         </div>
       </div>
 
@@ -1029,7 +1040,7 @@ function getAgentNameFromPath(path: string): string {
             </div>
             <div class="flex flex-wrap gap-2 pt-1">
               <button
-                class="text-[10px] px-2 py-1 rounded cursor-pointer transition-colors"
+                class="text-[11px] px-2 py-1 rounded cursor-pointer transition-colors"
                 style="background: var(--c-primary); color: white;"
                 :disabled="resolvingPlan || internalConflictRemovalSources.length === 0"
                 @click.stop="keepSelectedAgentCopy"
@@ -1037,7 +1048,7 @@ function getAgentNameFromPath(path: string): string {
                 {{ resolvingPlan ? "..." : t("manage.internal_conflict_keep_action") }}
               </button>
               <button
-                class="text-[10px] px-2 py-1 rounded cursor-pointer transition-colors"
+                class="text-[11px] px-2 py-1 rounded cursor-pointer transition-colors"
                 style="border: 1px solid var(--c-border); color: var(--c-text-secondary); background: var(--c-bg);"
                 :disabled="!selectedConflictSource || resolvingPlan"
                 @click.stop="executeConflictResolution"
@@ -1081,17 +1092,18 @@ function getAgentNameFromPath(path: string): string {
         style="accent-color: var(--c-primary);"
         @change="toggleSelectAllAgents"
       />
-      <span class="text-[10px]" style="color: var(--c-text-secondary);">
+      <span class="text-[11px]" style="color: var(--c-text-secondary);">
         {{ t("manage.select_agents") }}
       </span>
 
       <div v-if="actionableSelectedCount > 0" class="relative ml-auto">
         <button
-          class="text-[10px] px-2 py-1 rounded cursor-pointer transition-colors"
+          class="inline-flex items-center gap-1.5 text-[11px] px-2 py-1 rounded cursor-pointer transition-colors"
           style="background: var(--c-primary); color: white;"
           :disabled="batchOperating || skillIntents.length === 0"
           @click.stop="showBatchMenu = !showBatchMenu"
         >
+          <Loader2 v-if="batchOperating" :size="12" class="animate-spin" />
           {{ t("manage.batch_apply") }} ({{ actionableSelectedCount }})
         </button>
         <div
@@ -1111,7 +1123,7 @@ function getAgentNameFromPath(path: string): string {
               <component :is="intent.icon" :size="12" class="shrink-0" />
               <span class="truncate">{{ t(intent.labelKey, { count: intent.count }) }}</span>
             </span>
-            <span v-if="intent.needsConfirm" class="shrink-0 text-[10px]" style="color: var(--c-warning);">
+            <span v-if="intent.needsConfirm" class="shrink-0 text-[11px]" style="color: var(--c-warning);">
               {{ t("manage.requires_confirm") }}
             </span>
           </button>
@@ -1132,7 +1144,7 @@ function getAgentNameFromPath(path: string): string {
       <span class="text-xs font-medium" style="color: var(--c-text);">
         {{ t("manage.library") }}
       </span>
-      <span class="text-[10px]" style="color: var(--c-primary);">
+      <span class="text-[11px]" style="color: var(--c-primary);">
         {{ t("manage.current_library_version") }}
       </span>
       <button
@@ -1148,23 +1160,23 @@ function getAgentNameFromPath(path: string): string {
     <div
       v-for="group in groupedStatuses"
       :key="group.label"
-      class="mb-3 last:mb-0"
+      class="mb-4 last:mb-0"
     >
-      <div
-        class="flex items-center gap-2 mb-1.5 text-[10px] font-medium uppercase tracking-wide"
-        :style="{ color: group.color }"
-      >
+      <div class="flex items-center gap-2 px-1 mb-1.5 text-[11px] font-semibold" :style="{ color: group.color }">
         <span class="w-1.5 h-1.5 rounded-full" :style="{ background: group.color }" />
-        {{ group.label }} ({{ group.items.length }})
+        {{ group.label }}
+        <span class="text-[10px] font-medium opacity-70">({{ group.items.length }})</span>
       </div>
 
-      <div class="space-y-1">
+      <div class="overflow-hidden rounded-lg border" style="background: var(--c-surface); border-color: var(--c-border);">
         <div
-          v-for="item in group.items"
+          v-for="(item, i) in group.items"
           :key="item.agent.id"
-          class="flex items-center gap-2 px-2 py-1.5 rounded"
+          class="flex items-center gap-2.5 px-3 py-2 transition-colors"
+          :class="i > 0 ? 'border-t' : ''"
           :style="{
-            background: selectedAgents.has(item.agent.id) ? 'var(--c-primary-light)' : 'var(--c-bg)',
+            borderColor: 'var(--c-border-subtle)',
+            background: selectedAgents.has(item.agent.id) ? 'var(--c-primary-light)' : undefined,
           }"
         >
           <div class="flex items-center gap-2 min-w-0 flex-1">
@@ -1175,26 +1187,26 @@ function getAgentNameFromPath(path: string): string {
               style="accent-color: var(--c-primary);"
               @click.stop="toggleAgentSelect(item.agent.id)"
             />
-            <span class="text-[10px]" :style="{ color: item.statusColor }">
+            <span class="text-[11px]" :style="{ color: item.statusColor }">
               {{ item.statusIcon }}
             </span>
             <span class="text-xs font-medium truncate" style="color: var(--c-text);">
               {{ item.agent.name }}
             </span>
-            <span class="text-[10px] shrink-0" :style="{ color: item.statusColor }">
+            <span class="text-[11px] shrink-0" :style="{ color: item.statusColor }">
               {{ item.statusLabel }}
             </span>
             <template v-if="item.status === 'linked_elsewhere' && item.source?.symlink_target">
               <span
-                class="text-[10px] truncate flex-1 min-w-0 cursor-help"
+                class="text-[11px] truncate flex-1 min-w-0 cursor-help"
                 style="color: var(--c-warning);"
                 :title="item.source.symlink_target"
               >
                 → {{ getAgentNameFromPath(item.source.symlink_target) || item.source.symlink_target.split(/[/\\]/).slice(-2, -1)[0] || t('manage.link_target_unknown') }}
               </span>
-              <span class="text-[10px] shrink-0" style="color: var(--c-text-secondary);">|</span>
+              <span class="text-[11px] shrink-0" style="color: var(--c-text-secondary);">|</span>
               <span
-                class="text-[10px] shrink-0 cursor-help"
+                class="text-[11px] shrink-0 cursor-help"
                 style="color: var(--c-success);"
                 :title="vibeSource?.path || ''"
               >
@@ -1203,7 +1215,7 @@ function getAgentNameFromPath(path: string): string {
             </template>
             <span
               v-else-if="item.source?.symlink_target && item.status !== 'unlinked'"
-              class="text-[10px] truncate flex-1 min-w-0"
+              class="text-[11px] truncate flex-1 min-w-0"
               style="color: var(--c-text-secondary);"
             >
               → {{ item.source.symlink_target.split(/[/\\]/).pop() }}
@@ -1232,7 +1244,7 @@ function getAgentNameFromPath(path: string): string {
 
           <button
             v-if="item.action !== 'none' && (item.source || item.action === 'link') && !(item.action === 'sync_to_vibe' && skill.has_conflict)"
-            class="text-[10px] px-2 py-1 rounded cursor-pointer transition-colors shrink-0 whitespace-nowrap"
+            class="text-[11px] px-2 py-1 rounded cursor-pointer transition-colors shrink-0 whitespace-nowrap"
             :style="actionStyle(item.action)"
             :disabled="resolvingConflict === item.agent.id"
             :title="item.action === 'sync_to_vibe' ? t('manage.sync_scope_tip', { skill: skill.name || skill.id, agent: item.agent.name }) : undefined"
@@ -1242,7 +1254,7 @@ function getAgentNameFromPath(path: string): string {
           </button>
           <span
             v-else
-            class="text-[10px] shrink-0"
+            class="text-[11px] shrink-0"
             style="color: var(--c-text-secondary);"
           >
             —
@@ -1290,3 +1302,24 @@ function getAgentNameFromPath(path: string): string {
     />
   </div>
 </template>
+
+<style scoped>
+/* 来源行操作按钮（统一 24px 图标按钮） */
+.src-action {
+  width: 24px;
+  height: 24px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  border-radius: var(--radius-sm);
+  transition: background 0.15s ease, color 0.15s ease;
+}
+
+.src-action:hover:not(:disabled) {
+  background: var(--c-surface-hover);
+}
+
+.src-action:disabled {
+  opacity: 0.6;
+}
+</style>

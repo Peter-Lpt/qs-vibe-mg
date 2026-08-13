@@ -1,17 +1,28 @@
 <script setup lang="ts">
-import { ref } from "vue";
+import { computed, ref } from "vue";
 import { useI18n } from "vue-i18n";
 import { getCurrentWindow } from "@tauri-apps/api/window";
 import { useAppStore } from "../../stores/app";
+import { useCloseBehavior } from "../../composables/useCloseBehavior";
 
 const { t } = useI18n();
 const appStore = useAppStore();
 const appWindow = getCurrentWindow();
 
-// 关闭行为：ask | minimize_to_tray | close
-const closeBehavior = ref<string>(
-  localStorage.getItem("vibe-close-behavior") || "ask"
-);
+// 当前视图标题（自定义 header 左侧展示）
+const VIEW_LABELS: Record<string, string> = {
+  all: "sidebar.view_all",
+  attention: "sidebar.view_attention",
+  linked: "sidebar.view_linked",
+  unlinked: "sidebar.view_unlinked",
+  plugins: "sidebar.plugins",
+  history: "tabs.history",
+  settings: "app.settings",
+};
+const viewLabel = computed(() => t(VIEW_LABELS[appStore.activeView] ?? "sidebar.view_all"));
+
+// 关闭行为：ask | minimize_to_tray | close（共享单例，见 useCloseBehavior）
+const { closeBehavior, setCloseBehavior } = useCloseBehavior();
 const showCloseDialog = ref(false);
 const rememberChoice = ref(false);
 
@@ -46,8 +57,7 @@ async function handleCloseClick() {
 async function handleDialogChoice(choice: "minimize_to_tray" | "close") {
   showCloseDialog.value = false;
   if (rememberChoice.value) {
-    closeBehavior.value = choice;
-    localStorage.setItem("vibe-close-behavior", choice);
+    setCloseBehavior(choice);
   }
   if (choice === "minimize_to_tray") {
     await hideWindow();
@@ -73,55 +83,45 @@ async function handleTitlebarMouseDown(event: MouseEvent) {
 
 <template>
   <div class="app-shell-root flex flex-col min-h-0">
-    <header class="app-shell-header flex items-center gap-5 px-5 py-3 shrink-0">
-      <div
-        class="flex items-center gap-2.5 shrink-0 select-none"
-        @mousedown="handleTitlebarMouseDown"
-      >
-        <div class="brand-mark">
-          QS
-        </div>
-        <div class="min-w-0">
-          <h1 class="text-sm font-semibold leading-tight" style="color: var(--c-text-strong);">
-            {{ t('app.workspace_title') }}
-          </h1>
-          <p class="text-[9px] leading-tight opacity-50" style="color: var(--c-text-secondary);">
-            {{ t('app.title') }}
-          </p>
-        </div>
-      </div>
-
-      <div
-        class="titlebar-drag-spacer flex-1 self-stretch min-w-4"
-        @mousedown="handleTitlebarMouseDown"
-      />
-
-      <div class="ml-auto flex items-center gap-1 shrink-0">
-        <button
-          class="icon-button"
-          @click.stop="appStore.setTheme(appStore.resolvedTheme === 'dark' ? 'light' : 'dark')"
-          :title="t('settings.theme')"
-        >
-          <Sun v-if="appStore.resolvedTheme === 'dark'" :size="16" />
-          <Moon v-else :size="16" />
-        </button>
-        <div class="titlebar-divider" />
-        <button class="window-button" :title="t('app.window_minimize')" @click.stop="minimizeWindow">
-          <Minus :size="14" />
-        </button>
-        <button class="window-button" :title="t('app.window_maximize')" @click.stop="toggleMaximizeWindow">
-          <Square :size="12" />
-        </button>
-        <button class="window-button window-button-close" :title="t('app.window_close')" @click.stop="handleCloseClick">
-          <X :size="15" />
-        </button>
-      </div>
-    </header>
-
     <div class="flex flex-1 min-h-0">
       <slot name="sidebar" />
-      <div class="app-shell-content flex-1 min-w-0 min-h-0 overflow-y-auto px-5 py-4" style="background: var(--c-bg);">
-        <slot />
+      <div class="flex min-w-0 flex-1 flex-col">
+        <header class="app-shell-header flex items-center gap-2 px-4 shrink-0">
+          <div
+            class="flex shrink-0 select-none items-center gap-2"
+            @mousedown="handleTitlebarMouseDown"
+          >
+            <span class="text-xs font-semibold" style="color: var(--c-text-secondary);">{{ viewLabel }}</span>
+          </div>
+
+          <div
+            class="titlebar-drag-spacer flex-1 self-stretch min-w-4"
+            @mousedown="handleTitlebarMouseDown"
+          />
+
+          <button
+            class="icon-button"
+            @click.stop="appStore.setTheme(appStore.resolvedTheme === 'dark' ? 'light' : 'dark')"
+            :title="t('settings.theme')"
+          >
+            <Sun v-if="appStore.resolvedTheme === 'dark'" :size="16" />
+            <Moon v-else :size="16" />
+          </button>
+          <div class="titlebar-divider" />
+          <button class="window-button" :title="t('app.window_minimize')" @click.stop="minimizeWindow">
+            <Minus :size="14" />
+          </button>
+          <button class="window-button" :title="t('app.window_maximize')" @click.stop="toggleMaximizeWindow">
+            <Square :size="12" />
+          </button>
+          <button class="window-button window-button-close" :title="t('app.window_close')" @click.stop="handleCloseClick">
+            <X :size="15" />
+          </button>
+        </header>
+
+        <div class="app-shell-content flex-1 min-w-0 min-h-0 overflow-y-auto px-5 py-4" style="background: var(--c-bg);">
+          <slot />
+        </div>
       </div>
     </div>
 

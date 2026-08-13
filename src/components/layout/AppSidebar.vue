@@ -1,6 +1,7 @@
 <script setup lang="ts">
 import { computed, onUnmounted, ref, watch } from "vue";
 import { useI18n } from "vue-i18n";
+import { getCurrentWindow } from "@tauri-apps/api/window";
 import type { Agent, SmartViewId, ViewId } from "../../types";
 import { SMART_VIEWS, type SmartViewDef } from "../../composables/useSmartViews";
 import type {
@@ -32,6 +33,7 @@ const emit = defineEmits<{
 }>();
 
 const { t } = useI18n();
+const appWindow = getCurrentWindow();
 
 // --- sidebar resize ---
 const sidebarWidth = ref(208);
@@ -75,9 +77,24 @@ function isActive(view: SmartViewDef): boolean {
 
 function itemStyle(view: SmartViewDef) {
   if (isActive(view)) {
-    return { background: "var(--c-primary-light)", color: "var(--c-primary)" };
+    return {
+      background: "var(--c-primary-light)",
+      color: "var(--c-primary)",
+      boxShadow: "inset 3px 0 0 var(--c-primary)",
+    };
   }
   return { color: "var(--c-text-secondary)" };
+}
+
+// 品牌区兼作窗口拖拽区（双击最大化）
+async function handleBrandMouseDown(event: MouseEvent) {
+  if (event.button !== 0) return;
+  event.preventDefault();
+  if (event.detail === 2) {
+    await appWindow.toggleMaximize();
+    return;
+  }
+  await appWindow.startDragging();
 }
 
 // --- filter section ---
@@ -91,6 +108,36 @@ const activeFilterCount = computed(() =>
 watch(activeFilterCount, (count) => {
   if (count > 0) filterExpanded.value = true;
 });
+
+// ── 筛选区键盘导航：←/→ 在 chips 间移动焦点，Enter/Space 原生激活，Esc 收拢 ──
+const filterAreaRef = ref<HTMLElement | null>(null);
+const filterToggleRef = ref<HTMLElement | null>(null);
+
+function getFilterButtons(): HTMLButtonElement[] {
+  const root = filterAreaRef.value;
+  if (!root) return [];
+  return Array.from(root.querySelectorAll<HTMLButtonElement>("button:not(:disabled)"));
+}
+
+function handleFilterKeydown(e: KeyboardEvent) {
+  if (!filterExpanded.value) return;
+  if (e.key === "Escape") {
+    e.preventDefault();
+    filterExpanded.value = false;
+    filterToggleRef.value?.focus();
+    return;
+  }
+  if (e.key !== "ArrowRight" && e.key !== "ArrowLeft") return;
+  e.preventDefault();
+  const buttons = getFilterButtons();
+  if (buttons.length === 0) return;
+  const idx = buttons.indexOf(document.activeElement as HTMLButtonElement);
+  const next =
+    e.key === "ArrowRight"
+      ? (idx + 1) % buttons.length
+      : (idx - 1 + buttons.length) % buttons.length;
+  buttons[next]?.focus();
+}
 </script>
 
 <style scoped>
@@ -100,7 +147,7 @@ watch(activeFilterCount, (count) => {
   gap: 3px;
   padding: 1px 6px;
   border-radius: 4px;
-  font-size: 10px;
+  font-size: 11px;
   line-height: 18px;
   cursor: pointer;
   transition: all 0.15s ease;
@@ -145,7 +192,7 @@ watch(activeFilterCount, (count) => {
 }
 
 .sidebar-chip__count {
-  font-size: 9px;
+  font-size: 10px;
   opacity: 0.6;
 }
 
@@ -156,15 +203,32 @@ watch(activeFilterCount, (count) => {
 
 <template>
   <div
-    class="relative flex h-full shrink-0"
+    class="relative flex h-full shrink-0 flex-col"
     :style="{ width: sidebarWidth + 'px' }"
   >
+    <!-- 品牌区（兼窗口拖拽区） -->
+    <div
+      class="sidebar-brand flex shrink-0 select-none items-center gap-2.5 border-b px-4 pb-3 pt-4"
+      style="background: var(--c-surface); border-color: var(--c-border-subtle);"
+      @mousedown="handleBrandMouseDown"
+    >
+      <div class="brand-mark">QS</div>
+      <div class="min-w-0">
+        <div class="truncate text-sm font-semibold leading-tight" style="color: var(--c-text-strong);">
+          {{ t("app.workspace_title") }}
+        </div>
+        <div class="truncate text-[10px] leading-tight opacity-60" style="color: var(--c-text-secondary);">
+          {{ t("app.title") }}
+        </div>
+      </div>
+    </div>
+
     <nav
-      class="flex h-full flex-1 flex-col gap-0.5 overflow-y-auto border-r px-3 py-4"
+      class="flex h-full flex-1 flex-col gap-0.5 overflow-y-auto border-r px-3 pb-4 pt-3"
       style="background: var(--c-surface); border-color: var(--c-border);"
       aria-label="views"
     >
-      <div class="px-2 pb-1.5 text-[10px] font-semibold uppercase tracking-wide" style="color: var(--c-text-tertiary);">
+      <div class="px-2 pb-1.5 text-[11px] font-semibold uppercase tracking-wide" style="color: var(--c-text-tertiary);">
         {{ t("sidebar.skills_library") }}
       </div>
 
@@ -181,13 +245,13 @@ watch(activeFilterCount, (count) => {
         <span class="flex-1 truncate text-left">{{ t(view.labelKey) }}</span>
         <span
           v-if="view.showBadge && counts[view.id] > 0"
-          class="min-w-4.5 rounded-full px-1 text-center text-[9px] leading-3.5"
+          class="min-w-4.5 rounded-full px-1 text-center text-[10px] leading-3.5"
           style="background: var(--c-warning); color: white;"
         >{{ counts[view.id] }}</span>
-        <span v-else class="text-[10px]" style="color: var(--c-text-tertiary);">{{ counts[view.id] }}</span>
+        <span v-else class="text-[11px]" style="color: var(--c-text-tertiary);">{{ counts[view.id] }}</span>
       </button>
 
-      <div class="px-2 pb-1.5 pt-4 text-[10px] font-semibold uppercase tracking-wide" style="color: var(--c-text-tertiary);">
+      <div class="px-2 pb-1.5 pt-5 text-[11px] font-semibold uppercase tracking-wide" style="color: var(--c-text-tertiary);">
         {{ t("sidebar.section_source") }}
       </div>
 
@@ -197,7 +261,7 @@ watch(activeFilterCount, (count) => {
         class="flex items-center gap-2 rounded-md px-2.5 py-1.5 text-xs cursor-pointer transition-colors hover:bg-[var(--c-surface-hover)]"
         :style="
           isActive(pluginView)
-            ? { background: 'var(--c-plugin-light, rgba(139, 92, 246, 0.15))', color: 'var(--c-plugin, #8b5cf6)' }
+            ? { background: 'var(--c-plugin-light, rgba(139, 92, 246, 0.15))', color: 'var(--c-plugin, #8b5cf6)', boxShadow: 'inset 3px 0 0 var(--c-plugin, #8b5cf6)' }
             : { color: 'var(--c-text-secondary)' }
         "
         :aria-current="isActive(pluginView) ? 'page' : undefined"
@@ -205,16 +269,18 @@ watch(activeFilterCount, (count) => {
       >
         <component :is="pluginView.icon" :size="14" class="shrink-0" />
         <span class="flex-1 truncate text-left">{{ t(pluginView.labelKey) }}</span>
-        <span class="text-[10px]" style="color: var(--c-text-tertiary);">{{ counts[pluginView.id] }}</span>
+        <span class="text-[11px]" style="color: var(--c-text-tertiary);">{{ counts[pluginView.id] }}</span>
       </button>
 
       <!-- 筛选区（可折叠） -->
       <div class="my-2 border-t" style="border-color: var(--c-border-subtle);" />
 
       <button
+        ref="filterToggleRef"
         type="button"
-        class="flex items-center gap-1.5 px-2 py-1 text-[10px] font-semibold uppercase tracking-wide cursor-pointer transition-colors hover:bg-[var(--c-surface-hover)] rounded-md"
+        class="flex items-center gap-1.5 px-2 py-1 text-[11px] font-semibold uppercase tracking-wide cursor-pointer transition-colors hover:bg-[var(--c-surface-hover)] rounded-md"
         style="color: var(--c-text-tertiary);"
+        :aria-expanded="filterExpanded"
         @click="filterExpanded = !filterExpanded"
       >
         <ChevronRight
@@ -225,13 +291,19 @@ watch(activeFilterCount, (count) => {
         {{ t("sidebar.filters") }}
         <span
           v-if="activeFilterCount > 0"
-          class="ml-auto rounded-full px-1.5 text-[9px] leading-3.5"
+          class="ml-auto rounded-full px-1.5 text-[10px] leading-3.5"
           style="background: var(--c-primary); color: white;"
         >{{ activeFilterCount }}</span>
       </button>
 
       <template v-if="filterExpanded">
-        <div class="px-2 pt-1 pb-1.5 space-y-1.5">
+        <div
+          ref="filterAreaRef"
+          class="px-2 pt-1 pb-1.5 space-y-1.5"
+          role="group"
+          aria-label="filters"
+          @keydown="handleFilterKeydown"
+        >
           <!-- 状态筛选（异常+范围） -->
           <div class="flex flex-wrap gap-1">
             <button
@@ -274,7 +346,7 @@ watch(activeFilterCount, (count) => {
               <span class="sidebar-chip__label">{{ agent.name }}</span>
               <span class="sidebar-chip__count">{{ agentCounts[agent.id] ?? 0 }}</span>
             </button>
-            <span v-if="agents.length === 0" class="text-[10px] px-1" style="color: var(--c-text-tertiary);">
+            <span v-if="agents.length === 0" class="text-[11px] px-1" style="color: var(--c-text-tertiary);">
               {{ t("manage.no_agent_filter") }}
             </span>
           </div>
@@ -290,7 +362,7 @@ watch(activeFilterCount, (count) => {
         class="flex items-center gap-2 rounded-md px-2.5 py-1.5 text-xs cursor-pointer transition-colors hover:bg-[var(--c-surface-hover)]"
         :style="
           activeView === 'history'
-            ? { background: 'var(--c-primary-light)', color: 'var(--c-primary)' }
+            ? { background: 'var(--c-primary-light)', color: 'var(--c-primary)', boxShadow: 'inset 3px 0 0 var(--c-primary)' }
             : { color: 'var(--c-text-secondary)' }
         "
         :aria-current="activeView === 'history' ? 'page' : undefined"
@@ -305,7 +377,7 @@ watch(activeFilterCount, (count) => {
         class="flex items-center gap-2 rounded-md px-2.5 py-1.5 text-xs cursor-pointer transition-colors hover:bg-[var(--c-surface-hover)]"
         :style="
           activeView === 'settings'
-            ? { background: 'var(--c-primary-light)', color: 'var(--c-primary)' }
+            ? { background: 'var(--c-primary-light)', color: 'var(--c-primary)', boxShadow: 'inset 3px 0 0 var(--c-primary)' }
             : { color: 'var(--c-text-secondary)' }
         "
         :aria-current="activeView === 'settings' ? 'page' : undefined"
