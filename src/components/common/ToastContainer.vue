@@ -1,7 +1,30 @@
 <script setup lang="ts">
+import { CheckCircle, Info, TriangleAlert, XCircle } from "@lucide/vue";
 import { useToast } from "../../composables/useToast";
+import type { Toast } from "../../composables/useToast";
 
 const { toasts, dismiss } = useToast();
+
+const toastIcons: Record<Toast["type"], typeof CheckCircle> = {
+  success: CheckCircle,
+  error: XCircle,
+  warning: TriangleAlert,
+  info: Info,
+};
+
+const toastAccents: Record<Toast["type"], string> = {
+  success: "var(--c-success)",
+  error: "var(--c-danger)",
+  warning: "var(--c-warning)",
+  info: "var(--c-primary)",
+};
+
+const toastTracks: Record<Toast["type"], string> = {
+  success: "var(--c-success-light)",
+  error: "var(--c-danger-light)",
+  warning: "var(--c-warning-light)",
+  info: "var(--c-primary-light)",
+};
 </script>
 
 <template>
@@ -18,31 +41,90 @@ const { toasts, dismiss } = useToast();
         <div
           v-for="toast in toasts"
           :key="toast.id"
-          class="px-4 py-2.5 rounded-lg text-xs shadow-md cursor-pointer pointer-events-auto transition-all"
+          class="toast-card pointer-events-auto cursor-pointer"
+          :title="toast.message"
           :style="{
-            background: toast.type === 'success'
-              ? 'var(--c-success-light)'
-              : toast.type === 'error'
-                ? 'var(--c-danger-light)'
-                : 'var(--c-primary-light)',
-            color: toast.type === 'success'
-              ? 'var(--c-success)'
-              : toast.type === 'error'
-                ? 'var(--c-danger)'
-                : 'var(--c-primary)',
-            border: '1px solid',
-            borderColor: toast.type === 'success'
-              ? 'var(--c-success)'
-              : toast.type === 'error'
-                ? 'var(--c-danger)'
-                : 'var(--c-primary)',
-            opacity: 0.9,
+            '--toast-accent': toastAccents[toast.type],
+            '--toast-track': toastTracks[toast.type],
           }"
           @click="dismiss(toast.id)"
         >
-          {{ toast.message }}
+          <component
+            :is="toastIcons[toast.type]"
+            :size="14"
+            class="toast-icon shrink-0"
+            aria-hidden="true"
+          />
+          <p class="toast-message">{{ toast.message }}</p>
+          <span class="toast-progress-track" aria-hidden="true">
+            <span
+              class="toast-progress-bar"
+              :style="{ animationDuration: `${toast.duration}ms` }"
+            />
+          </span>
         </div>
       </TransitionGroup>
     </div>
   </Teleport>
 </template>
+
+<style scoped>
+.toast-card {
+  position: relative;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 10px 12px 13px 10px;
+  background: var(--c-surface);
+  border-radius: 10px;
+  border-left: 3px solid var(--toast-accent);
+  box-shadow: var(--shadow-pop);
+  overflow: hidden;
+}
+
+.toast-icon {
+  color: var(--toast-accent);
+  flex-shrink: 0;
+}
+
+.toast-message {
+  margin: 0;
+  font-size: 12px;
+  line-height: 1.45;
+  color: var(--c-text);
+  word-break: break-word;
+  display: -webkit-box;
+  -webkit-line-clamp: 2;
+  -webkit-box-orient: vertical;
+  overflow: hidden;
+}
+
+.toast-progress-track {
+  position: absolute;
+  left: 3px;
+  right: 0;
+  bottom: 0;
+  height: 2px;
+  background: var(--toast-track);
+}
+
+.toast-progress-bar {
+  display: block;
+  width: 100%;
+  height: 100%;
+  background: var(--toast-accent);
+  transform-origin: left center;
+  animation-name: toast-progress;
+  animation-timing-function: linear;
+  animation-fill-mode: forwards;
+}
+
+@keyframes toast-progress {
+  from {
+    transform: scaleX(1);
+  }
+  to {
+    transform: scaleX(0);
+  }
+}
+</style>

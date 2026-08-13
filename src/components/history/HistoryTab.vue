@@ -1,9 +1,11 @@
 <script setup lang="ts">
-import { computed, ref, watch } from "vue";
+import { computed, ref, watch, type Component } from "vue";
 import { useI18n } from "vue-i18n";
+import { Link2, Unlink, Package, Download, Trash2, Undo2, Redo2, Info } from "@lucide/vue";
 import { useHistoryStore } from "../../stores/history";
 import { useSkillsStore } from "../../stores/skills";
 import { useToast } from "../../composables/useToast";
+import type { HistoryEntry } from "../../types";
 import ConfirmDialog from "../common/ConfirmDialog.vue";
 import EmptyState from "../common/EmptyState.vue";
 import SkeletonCard from "../common/SkeletonCard.vue";
@@ -34,6 +36,37 @@ const totalPages = computed(() =>
 const pagedEntries = computed(() => {
   const start = (currentPage.value - 1) * pageSize;
   return historyStore.filteredEntries.slice(start, start + pageSize);
+});
+
+// 按天分组（展示层）：今天 / 昨天 / 更早 —— 只作用于当前页，分页与筛选逻辑不变
+type HistoryGroupKey = "today" | "yesterday" | "earlier";
+
+function getDayKey(ts: string): HistoryGroupKey {
+  const now = new Date();
+  const todayStart = new Date(now.getFullYear(), now.getMonth(), now.getDate());
+  const yesterdayStart = new Date(todayStart);
+  yesterdayStart.setDate(yesterdayStart.getDate() - 1);
+
+  const date = new Date(ts);
+  const dayStart = new Date(date.getFullYear(), date.getMonth(), date.getDate());
+
+  if (dayStart.getTime() === todayStart.getTime()) return "today";
+  if (dayStart.getTime() === yesterdayStart.getTime()) return "yesterday";
+  return "earlier";
+}
+
+const groupedEntries = computed(() => {
+  const groups: { key: HistoryGroupKey; entries: HistoryEntry[] }[] = [];
+  for (const entry of pagedEntries.value) {
+    const key = getDayKey(entry.timestamp);
+    const group = groups.find((g) => g.key === key);
+    if (group) {
+      group.entries.push(entry);
+    } else {
+      groups.push({ key, entries: [entry] });
+    }
+  }
+  return groups;
 });
 
 watch(
@@ -104,24 +137,22 @@ function getActionLabel(entry: {
   }
 }
 
-function getActionIcon(action: string): string {
+function getActionIcon(action: string): Component {
   switch (action) {
     case "link":
-      return "🔗";
-    case "unlink":
-      return "❌";
-    case "detach_keep_local_copy":
-      return "📦";
-    case "install":
-      return "📥";
-    case "delete":
-      return "🗑️";
     case "batch_link":
-      return "🔗";
+      return Link2;
+    case "unlink":
     case "batch_unlink":
-      return "❌";
+      return Unlink;
+    case "detach_keep_local_copy":
+      return Package;
+    case "install":
+      return Download;
+    case "delete":
+      return Trash2;
     default:
-      return "📋";
+      return Info;
   }
 }
 
@@ -202,7 +233,8 @@ async function handleClearHistory() {
         style="border-color: var(--c-border); color: var(--c-text-secondary); background: var(--c-surface);"
         @click="showClearConfirm = true"
       >
-        🗑 {{ t('history.clear') }}
+        <Trash2 :size="14" class="shrink-0" />
+        {{ t('history.clear') }}
       </button>
     </div>
 
@@ -255,7 +287,7 @@ async function handleClearHistory() {
     <!-- 空状态 -->
     <EmptyState
       v-else-if="historyStore.filteredEntries.length === 0"
-      icon="🕐"
+      icon="Clock"
       :title="historyStore.searchQuery || historyStore.actionFilter ? t('history.no_results') : t('history.empty')"
     />
 
@@ -275,8 +307,18 @@ async function handleClearHistory() {
           </tr>
         </thead>
         <tbody>
+          <template v-for="group in groupedEntries" :key="group.key">
+          <tr style="background: var(--c-surface-muted);">
+            <td
+              colspan="5"
+              class="px-3 py-1.5 text-[11px] font-medium"
+              style="color: var(--c-text-secondary);"
+            >
+              {{ t(`history.group_${group.key}`) }}
+            </td>
+          </tr>
           <tr
-            v-for="entry in pagedEntries"
+            v-for="entry in group.entries"
             :key="entry.id"
             class="border-b transition-colors hover:opacity-90"
             :style="{
@@ -292,7 +334,7 @@ async function handleClearHistory() {
                 class="inline-flex items-center gap-1 px-1.5 py-0.5 rounded text-xs font-medium"
                 :style="{ color: getActionColor(entry.action) }"
               >
-                {{ getActionIcon(entry.action) }}
+                <component :is="getActionIcon(entry.action)" :size="14" class="shrink-0" />
                 <span>{{ t(`history.action_${entry.action}`) }}</span>
               </span>
             </td>
@@ -315,21 +357,23 @@ async function handleClearHistory() {
             <td class="py-2.5 text-right">
               <button
                 v-if="canUndoEntry(entry)"
-                class="px-2 py-1 text-xs rounded border cursor-pointer transition-colors hover:opacity-80"
+                class="px-2 py-1 text-xs rounded border cursor-pointer transition-colors hover:opacity-80 inline-flex items-center gap-1"
                 style="border-color: var(--c-border); color: var(--c-primary);"
                 :title="t('history.undo_entry')"
                 @click="handleEntryUndo(entry.id)"
               >
-                ↩ {{ t('history.undo_entry') }}
+                <Undo2 :size="14" class="shrink-0" />
+                {{ t('history.undo_entry') }}
               </button>
               <button
                 v-else-if="canRedoEntry(entry)"
-                class="px-2 py-1 text-xs rounded border cursor-pointer transition-colors hover:opacity-80"
+                class="px-2 py-1 text-xs rounded border cursor-pointer transition-colors hover:opacity-80 inline-flex items-center gap-1"
                 style="border-color: var(--c-border); color: var(--c-primary);"
                 :title="t('history.redo_entry')"
                 @click="handleEntryRedo(entry.id)"
               >
-                ↪ {{ t('history.redo_entry') }}
+                <Redo2 :size="14" class="shrink-0" />
+                {{ t('history.redo_entry') }}
               </button>
               <span
                 v-else
@@ -340,6 +384,7 @@ async function handleClearHistory() {
               </span>
             </td>
           </tr>
+          </template>
         </tbody>
       </table>
     </div>
