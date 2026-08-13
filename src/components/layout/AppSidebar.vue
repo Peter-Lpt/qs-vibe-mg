@@ -273,7 +273,7 @@ function handleFilterKeydown(e: KeyboardEvent) {
       </button>
 
       <!-- 筛选区（可折叠） -->
-      <div class="my-2 border-t" style="border-color: var(--c-border-subtle);" />
+      <div class="my-2 border-t" style="border-color: color-mix(in srgb, var(--c-border-subtle) 55%, transparent);" />
 
       <button
         ref="filterToggleRef"
@@ -355,7 +355,7 @@ function handleFilterKeydown(e: KeyboardEvent) {
 
       <div class="flex-1" />
 
-      <div class="my-2 border-t" style="border-color: var(--c-border-subtle);" />
+      <div class="my-2 border-t" style="border-color: color-mix(in srgb, var(--c-border-subtle) 55%, transparent);" />
 
       <button
         type="button"

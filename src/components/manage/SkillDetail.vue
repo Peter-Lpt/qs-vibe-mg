@@ -767,8 +767,8 @@ function getAgentNameFromPath(path: string): string {
 
 <template>
   <div class="pb-1">
-    <div class="mb-3 overflow-hidden rounded-lg border" style="background: var(--c-surface); border-color: var(--c-border);">
-      <div class="flex items-center justify-between gap-2 border-b px-3 py-2" style="border-color: var(--c-border-subtle); background: color-mix(in srgb, var(--c-surface) 84%, var(--c-bg));">
+    <div class="mt-3 mb-3 overflow-hidden rounded-lg border" style="background: var(--c-surface); border-color: var(--c-border);">
+      <div class="flex items-center justify-between gap-2 border-b px-3 py-2" style="border-color: color-mix(in srgb, var(--c-border-subtle) 55%, transparent); background: color-mix(in srgb, var(--c-surface) 84%, var(--c-bg));">
         <div class="flex items-center gap-1.5 text-[11px] font-semibold" style="color: var(--c-text);">
           <Box :size="13" />
           {{ t("manage.sources_title") }}
@@ -785,11 +785,12 @@ function getAgentNameFromPath(path: string): string {
           {{ updateCheck?.available ? t('manage.skill_update_available') : t('manage.check_skill_update') }}
         </button>
       </div>
-      <div class="divide-y" style="border-color: var(--c-border-subtle);">
+      <div>
         <div
           v-for="row in sourceRows"
           :key="row.source.path"
-          class="group flex items-center gap-2.5 px-3 py-2 transition-colors hover:bg-[var(--c-surface-hover)]"
+          class="group flex items-center gap-2.5 border-b px-3 py-2 transition-colors last:border-b-0 hover:bg-[var(--c-surface-hover)]"
+          style="border-color: color-mix(in srgb, var(--c-border-subtle) 55%, transparent);"
           :title="row.originTitle || undefined"
         >
           <span
@@ -1175,7 +1176,7 @@ function getAgentNameFromPath(path: string): string {
           class="flex items-center gap-2.5 px-3 py-2 transition-colors"
           :class="i > 0 ? 'border-t' : ''"
           :style="{
-            borderColor: 'var(--c-border-subtle)',
+            borderColor: 'color-mix(in srgb, var(--c-border-subtle) 55%, transparent)',
             background: selectedAgents.has(item.agent.id) ? 'var(--c-primary-light)' : undefined,
           }"
         >
