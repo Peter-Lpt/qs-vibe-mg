@@ -52,6 +52,12 @@ import {
   Sun,
   Wrench,
   Puzzle,
+  Clock,
+  Download,
+  Info,
+  Loader2,
+  Redo2,
+  Undo2,
 } from "@lucide/vue";
 
 const icons = {
@@ -105,6 +111,12 @@ const icons = {
   Sun,
   Wrench,
   Puzzle,
+  Clock,
+  Download,
+  Info,
+  Loader2,
+  Redo2,
+  Undo2,
 };
 
 export function registerIcons(app: App) {

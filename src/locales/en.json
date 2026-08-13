@@ -1,7 +1,9 @@
 {
   "common": {
     "cancel": "Cancel",
-    "confirm": "Confirm"
+    "confirm": "Confirm",
+    "close": "Close",
+    "select": "Select"
   },
   "app": {
     "title": "QS VIBE Manager",
@@ -108,6 +110,7 @@
     "status_linked_elsewhere": "Linked elsewhere",
     "status_duplicate": "Duplicate",
     "missing_name": "Missing",
+    "no_description": "No description",
     "real_file": "Real file",
     "symlink_to": "symlink → {target}",
     "broken_symlink": "symlink (broken)",
@@ -418,6 +421,9 @@
   },
   "history": {
     "tab_title": "History",
+    "group_today": "Today",
+    "group_yesterday": "Yesterday",
+    "group_earlier": "Earlier",
     "undo": "Undo",
     "redo": "Redo",
     "empty": "No history yet",

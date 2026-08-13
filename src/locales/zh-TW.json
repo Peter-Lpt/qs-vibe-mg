@@ -1,7 +1,9 @@
 {
   "common": {
     "cancel": "取消",
-    "confirm": "確認"
+    "confirm": "確認",
+    "close": "關閉",
+    "select": "選擇"
   },
   "app": {
     "title": "QS VIBE 管理",
@@ -108,6 +110,7 @@
     "status_linked_elsewhere": "連結到其他位置",
     "status_duplicate": "重複",
     "missing_name": "缺欄位",
+    "no_description": "暫無描述",
     "real_file": "真實檔案",
     "symlink_to": "symlink → {target}",
     "broken_symlink": "symlink (斷鏈)",
@@ -418,6 +421,9 @@
   },
   "history": {
     "tab_title": "操作歷史",
+    "group_today": "今天",
+    "group_yesterday": "昨天",
+    "group_earlier": "更早",
     "undo": "撤銷",
     "redo": "重做",
     "empty": "暫無操作記錄",
