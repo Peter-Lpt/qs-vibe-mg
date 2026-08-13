@@ -113,8 +113,8 @@ body {
 .app-shell-header {
   position: relative;
   z-index: 100;
-  flex: 0 0 46px;
-  min-height: 40px;
+  flex: 0 0 56px;
+  min-height: 48px;
   user-select: none;
   background: color-mix(in srgb, var(--c-surface) 94%, var(--c-bg));
   border-bottom: 1px solid var(--c-border);

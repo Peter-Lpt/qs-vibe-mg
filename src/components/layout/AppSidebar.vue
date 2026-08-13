@@ -206,10 +206,10 @@ function handleFilterKeydown(e: KeyboardEvent) {
     class="relative flex h-full shrink-0 flex-col"
     :style="{ width: sidebarWidth + 'px' }"
   >
-    <!-- 品牌区（兼窗口拖拽区） -->
+    <!-- 品牌区（兼窗口拖拽区），高度与内容区 header 对齐（56px） -->
     <div
-      class="sidebar-brand flex shrink-0 select-none items-center gap-2.5 border-b px-4 pb-3 pt-4"
-      style="background: var(--c-surface); border-color: var(--c-border-subtle);"
+      class="sidebar-brand flex h-[56px] shrink-0 select-none items-center gap-2.5 border-b px-4"
+      style="background: var(--c-surface); border-color: var(--c-border);"
       @mousedown="handleBrandMouseDown"
     >
       <div class="brand-mark">QS</div>

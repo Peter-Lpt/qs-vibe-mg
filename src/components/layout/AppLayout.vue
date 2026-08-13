@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, ref } from "vue";
+import { ref } from "vue";
 import { useI18n } from "vue-i18n";
 import { getCurrentWindow } from "@tauri-apps/api/window";
 import { useAppStore } from "../../stores/app";
@@ -8,18 +8,6 @@ import { useCloseBehavior } from "../../composables/useCloseBehavior";
 const { t } = useI18n();
 const appStore = useAppStore();
 const appWindow = getCurrentWindow();
-
-// 当前视图标题（自定义 header 左侧展示）
-const VIEW_LABELS: Record<string, string> = {
-  all: "sidebar.view_all",
-  attention: "sidebar.view_attention",
-  linked: "sidebar.view_linked",
-  unlinked: "sidebar.view_unlinked",
-  plugins: "sidebar.plugins",
-  history: "tabs.history",
-  settings: "app.settings",
-};
-const viewLabel = computed(() => t(VIEW_LABELS[appStore.activeView] ?? "sidebar.view_all"));
 
 // 关闭行为：ask | minimize_to_tray | close（共享单例，见 useCloseBehavior）
 const { closeBehavior, setCloseBehavior } = useCloseBehavior();
@@ -87,13 +75,6 @@ async function handleTitlebarMouseDown(event: MouseEvent) {
       <slot name="sidebar" />
       <div class="flex min-w-0 flex-1 flex-col">
         <header class="app-shell-header flex items-center gap-2 px-4 shrink-0">
-          <div
-            class="flex shrink-0 select-none items-center gap-2"
-            @mousedown="handleTitlebarMouseDown"
-          >
-            <span class="text-xs font-semibold" style="color: var(--c-text-secondary);">{{ viewLabel }}</span>
-          </div>
-
           <div
             class="titlebar-drag-spacer flex-1 self-stretch min-w-4"
             @mousedown="handleTitlebarMouseDown"
