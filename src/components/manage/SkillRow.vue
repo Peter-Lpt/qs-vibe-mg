@@ -223,7 +223,7 @@ function handleSyncPlugin() {
           v-for="project in projectLabels"
           :key="project.key"
           class="badge badge--primary shrink-0"
-          :title="project.name + ' (project)'"
+          :title="`${project.name} · ${t('manage.source_kind_project')}`"
         >
           {{ project.name }}
         </span>

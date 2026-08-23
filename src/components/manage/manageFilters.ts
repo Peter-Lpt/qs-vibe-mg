@@ -1,7 +1,7 @@
 import { computed, ref, type ComputedRef, type Ref, watch } from "vue";
 import type { Agent, Skill, SkillSource, SkillUpdateCheck } from "../../types";
 
-export type StatusPreset = "all" | "needs_attention" | "linked_any" | "unlinked_all";
+export type StatusPreset = "all" | "needs_attention" | "linked_any" | "unlinked_all" | "linked_elsewhere";
 export type IssueFilter = "conflict" | "dangling" | "duplicate" | "update_error";
 export type LibraryScope = "missing_library" | "library_only" | "project";
 export type AgentMatch = "any" | "exclude";
@@ -115,6 +115,10 @@ export function matchesStatusPreset(
   const sources = classifySkillSources(skill, agents);
   if (preset === "needs_attention") {
     return isNeedsAttention(skill, sources);
+  }
+  if (preset === "linked_elsewhere") {
+    // M2：修复面板「链接到其他位置」组的专用口径（不再借道 needs_attention 混入其它异常）
+    return sources.hasLinkedElsewhere;
   }
   if (preset === "linked_any") return sources.hasAgentSymlink;
   return !sources.hasAgentSymlink;
@@ -248,6 +252,7 @@ export function computeFacetCounts(
       needs_attention: count({ ...withoutStatus, statusPreset: "needs_attention" }),
       linked_any: count({ ...withoutStatus, statusPreset: "linked_any" }),
       unlinked_all: count({ ...withoutStatus, statusPreset: "unlinked_all" }),
+      linked_elsewhere: count({ ...withoutStatus, statusPreset: "linked_elsewhere" }),
     },
     issues: {
       conflict: count({ ...withoutIssues, issues: new Set(["conflict"]) }),

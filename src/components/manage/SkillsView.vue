@@ -16,8 +16,6 @@ import SkeletonCard from "../common/SkeletonCard.vue";
 import {
   useManageFilters,
   useManageSelection,
-  classifySkillSources,
-  isNeedsAttention,
   type LibraryScope,
 } from "./manageFilters";
 import type { SmartViewId } from "../../types";
@@ -53,6 +51,10 @@ function actionLabel(action: string): string {
 const filterModel = props.filterModel;
 const selectionModel = useManageSelection(filterModel.filteredSkills);
 
+// L2：搜索占位符按平台显示 Cmd/Ctrl（handler 实际两者都支持）
+const isMac = navigator.platform.toLowerCase().includes("mac");
+const searchPlaceholder = computed(() => `${t("skills.search")} (${isMac ? "Cmd" : "Ctrl"}+K)`);
+
 // ── 视图与预设 ──────────────────────────────────────
 const viewDef = computed(() => SMART_VIEWS.find((v) => v.id === props.view));
 const viewTitle = computed(() => (viewDef.value ? t(viewDef.value.labelKey) : props.view));
@@ -77,16 +79,15 @@ const displaySkills = filterModel.filteredSkills;
 const totalSkills = computed(() => skillsStore.skills.length);
 
 // ── 统计概览 ──────────────────────────────────
+// F3/UI-3：统计卡与侧边栏同源——直接消费 filterModel 的 facetCounts
+// （此前用 linked_agents.length 第五处派生，禁用 agent 时与点击后列表口径相反）
 const stats = computed(() => {
-  const all = skillsStore.skills;
-  const linked = all.filter((s) => s.linked_agents.length > 0);
-  const unlinked = all.filter((s) => s.linked_agents.length === 0);
-  const issues = all.filter((s) => isNeedsAttention(s, classifySkillSources(s, detectedAgents.value)));
+  const status = filterModel.facetCounts.value.status;
   return {
-    total: all.length,
-    linked: linked.length,
-    unlinked: unlinked.length,
-    issues: issues.length,
+    total: skillsStore.skills.length,
+    linked: status.linked_any,
+    unlinked: status.unlinked_all,
+    issues: status.needs_attention,
   };
 });
 
@@ -245,22 +246,43 @@ function clearUserFilters() {
 
 // ── 修复中心 ──────────────────────────────────
 function handleFilterGroup(group: RepairGroupId) {
+  // M1：组卡计数是全局口径——保留搜索词会出现「组卡 N、点击后 <N」的矛盾，
+  // 点击分组即表达"我要处理这类问题"，清掉关键词保证计数=所见
+  filterModel.clearQuery();
   if (group === "conflict") {
     filterModel.issues.value = new Set(["conflict"]);
   } else if (group === "dangling") {
     filterModel.issues.value = new Set(["dangling"]);
   } else if (group === "linked_elsewhere") {
-    // 筛选"链接到其他位置"的 skill
-    filterModel.statusPreset.value = "needs_attention";
+    // M2：不再借道 needs_attention（口径放大混入缺字段等其它异常），
+    // 改用专用状态预设，与 IssueRepairPanel 的 hasLinkedElsewhere 谓词同源
+    filterModel.statusPreset.value = "linked_elsewhere";
   } else {
     filterModel.libraryScope.value = new Set([...filterModel.libraryScope.value, "missing_library"]);
   }
-  // 自动全选（浮动条会自动出现）
-  selectionModel.toggleAllVisible();
+  // M2：遵守 IssueRepairPanel 的显式契约「不自动全选」——
+  // 此前 toggleAllVisible 会把非目标技能一并卷进批量作用域
 }
 
 // ── 详情展开 / 选择 ──────────────────────────────────
 const expandedSkillId = ref<string | null>(null);
+
+// H2：SkillRow 的「同步到库」按钮此前 emit 无人监听（死按钮）——
+// 接到 adopt 流程：把 plugin 副本导入中心库并刷新计数/列表
+const syncingPluginIds = ref(new Set<string>());
+async function handleSyncPlugin(skillId: string) {
+  if (syncingPluginIds.value.has(skillId)) return;
+  syncingPluginIds.value.add(skillId);
+  try {
+    await skillsStore.adoptPluginSkill(skillId);
+    toast.show(t("plugins.adopt_success"), "success");
+  } catch (e: unknown) {
+    toast.show(String(e), "error");
+  } finally {
+    syncingPluginIds.value.delete(skillId);
+  }
+}
+
 function toggleSkillSelect(skillId: string) {
   selectionModel.toggleOne(skillId);
 }
@@ -282,7 +304,7 @@ async function refreshManageData() {
     await Promise.all([
       skillsStore.refreshSkills(),
       agentsStore.fetchAgents(),
-      skillsStore.fetchIssues(),
+      skillsStore.refreshPluginSkillsCount(),
     ]);
     filterModel.normalizeAgents(detectedAgents.value);
     selectionModel.pruneMissing(skillsStore.skills);
@@ -343,9 +365,14 @@ function handleKeydown(event: KeyboardEvent) {
     searchInput.value?.focus();
   }
   if (event.key === "Escape") {
-    if (expandedSkillId.value) { expandedSkillId.value = null; return; }
+    // L11：按「最上层先关」排序——确认弹窗 > 排序菜单 > 展开行；
+    // M4：批量执行中不允许 Esc 关掉确认框绕过 busy 态
+    if (batchShowConfirm.value) {
+      if (!batchOperating.value) batchShowConfirm.value = false;
+      return;
+    }
     if (sortMenuOpen.value) { sortMenuOpen.value = false; return; }
-    if (batchShowConfirm.value) { batchShowConfirm.value = false; return; }
+    if (expandedSkillId.value) { expandedSkillId.value = null; return; }
   }
 }
 function handlePointerDown(event: PointerEvent) {
@@ -373,7 +400,7 @@ onMounted(async () => {
     scrollAttachTimer = null;
     getScrollContainer()?.addEventListener("scroll", handleScroll);
   }, 100);
-  // 数据由 App 层统一加载（fetchSkills/fetchAgents/fetchIssues），此处只消费
+  // 数据由 App 层统一加载（fetchSkills/fetchAgents），此处只消费
   filterModel.normalizeAgents(detectedAgents.value);
 });
 
@@ -481,7 +508,7 @@ defineExpose({
             <input
               ref="searchInput"
               v-model="filterModel.query.value"
-              :placeholder="t('skills.search') + ' (Ctrl+K)'"
+              :placeholder="searchPlaceholder"
               class="toolbar-control w-full rounded-md py-2 pl-9 pr-9 text-xs outline-none transition-colors"
             />
             <button
@@ -654,6 +681,7 @@ defineExpose({
           :expanded="expandedSkillId === skill.id"
           @toggle:select="toggleSkillSelect"
           @update:expanded="expandedSkillId = $event ? skill.id : null"
+          @sync-plugin="handleSyncPlugin"
         />
       </TransitionGroup>
 
@@ -757,7 +785,10 @@ defineExpose({
     <div
       v-if="batchShowConfirm && batchConfirmIntent"
       class="modal-backdrop fixed inset-0 z-50 flex items-center justify-center p-4"
-      @click.self="batchShowConfirm = false"
+      role="dialog"
+      aria-modal="true"
+      :aria-label="t(`batch.confirm_${batchConfirmIntent.id}_title`)"
+      @click.self="!batchOperating && (batchShowConfirm = false)"
     >
       <div class="modal-shell flex w-full max-w-lg flex-col" style="max-height: 80vh;">
         <div class="modal-header shrink-0">
@@ -768,6 +799,7 @@ defineExpose({
             class="inline-flex h-7 w-7 cursor-pointer items-center justify-center rounded-md"
             style="color: var(--c-text-secondary);"
             type="button"
+            :disabled="batchOperating"
             @click="batchShowConfirm = false"
           >
             &times;
@@ -802,6 +834,7 @@ defineExpose({
           <button
             class="rounded-md px-3 py-1.5 text-[11px] cursor-pointer"
             style="color: var(--c-text-secondary); border: 1px solid var(--c-border);"
+            :disabled="batchOperating"
             @click="batchShowConfirm = false"
           >
             {{ t("common.cancel") }}

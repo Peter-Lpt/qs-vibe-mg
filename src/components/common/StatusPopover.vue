@@ -89,7 +89,7 @@ onUnmounted(() => {
       <div
         v-if="modelValue"
         ref="popoverEl"
-        class="fixed z-[1000] rounded-lg border p-3"
+        class="fixed z-30 rounded-lg border p-3"
         :style="{
           ...style,
           background: 'var(--c-surface-raised)',

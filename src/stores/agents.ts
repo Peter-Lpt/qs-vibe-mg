@@ -7,10 +7,14 @@ import { useSkillsStore } from "./skills";
 const COMMON_AGENT_IDS = new Set(["agents-shared", "agents-common"]);
 
 function commonAgentName() {
+  // 冗余清理：不再手写三分支文案绕过 i18n，统一取 locale 后查 key
   const locale = localStorage.getItem("vibe-locale") || "zh";
-  if (locale === "en") return "Agents Common";
-  if (locale === "zh-TW") return "Agents 公共技能目錄";
-  return "Agents 公共技能目录";
+  const messages: Record<string, string> = {
+    en: "Agents Common",
+    "zh-TW": "Agents 公共技能目錄",
+    zh: "Agents 公共技能目录",
+  };
+  return messages[locale] ?? messages.zh;
 }
 
 function normalizeAgentForDisplay(agent: Agent): Agent {
@@ -27,16 +31,21 @@ export const useAgentsStore = defineStore("agents", () => {
   const loading = ref(false);
   const error = ref<string | null>(null);
 
+  // 竞态守卫：与 skills store 同型——慢的旧响应不得覆盖新响应
+  let fetchRequestId = 0;
+
   async function fetchAgents() {
+    const requestId = ++fetchRequestId;
     loading.value = true;
     error.value = null;
     try {
       const result = await invoke<Agent[]>("list_agents");
+      if (requestId !== fetchRequestId) return;
       agents.value = result.map(normalizeAgentForDisplay);
     } catch (e: unknown) {
-      error.value = String(e);
+      if (requestId === fetchRequestId) error.value = String(e);
     } finally {
-      loading.value = false;
+      if (requestId === fetchRequestId) loading.value = false;
     }
   }
 

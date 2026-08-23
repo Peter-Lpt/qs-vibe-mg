@@ -240,7 +240,7 @@ pub fn default_config() -> Config {
     }
 }
 
-/// 保存配置文件（P5：临时文件 + 原子 rename，避免中途写入损坏）
+/// 保存配置文件（P5：临时文件 + 原子 rename，避免中途写入损坏；M2：唯一 tmp 名）
 pub fn save_config(config: &Config) -> Result<(), VibeError> {
     let dir = vibe_skills_dir()?;
     if !dir.exists() {
@@ -251,7 +251,10 @@ pub fn save_config(config: &Config) -> Result<(), VibeError> {
     let content =
         serde_json::to_string_pretty(config).map_err(|e| VibeError::Config(e.to_string()))?;
 
-    let tmp = dir.join(format!("{}.tmp", CONFIG_FILE));
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static TMP_SEQ: AtomicU64 = AtomicU64::new(0);
+    let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+    let tmp = dir.join(format!("{}.{}.{}.tmp", CONFIG_FILE, std::process::id(), seq));
     fs::write(&tmp, &content)?;
     fs::rename(&tmp, &config_path)?;
     Ok(())
@@ -331,7 +334,8 @@ pub fn suggest_project_roots() -> Vec<ProjectRootSuggestion> {
         }
 
         let mut matched_dirs = Vec::new();
-        for relative in [".claude/skills", ".agents/skills", ".codex/skills", ".github/skills", "skills"] {
+        // F21：目录列表统一取 PROJECT_SKILL_SUBDIRS 常量
+        for relative in crate::utils::path::PROJECT_SKILL_SUBDIRS {
             if dir.join(relative).is_dir() {
                 matched_dirs.push(relative.to_string());
             }
@@ -420,16 +424,22 @@ fn cache_cell() -> &'static std::sync::Mutex<Option<AgentsCache>> {
     AGENTS_CACHE.get_or_init(|| std::sync::Mutex::new(None))
 }
 
+/// L1：锁中毒时恢复内层数据继续运行——
+/// 一个持锁线程 panic 不应让后续所有命令级联 panic
+fn lock_cache() -> std::sync::MutexGuard<'static, Option<AgentsCache>> {
+    cache_cell().lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
 /// 使 agent 缓存失效（add/update/remove agent、set_vibe_skills_path、所有链接变更后调用）
 pub fn invalidate_agents_cache() {
-    *cache_cell().lock().unwrap() = None;
+    *lock_cache() = None;
 }
 
 /// 读取 agent 列表；命中缓存且 vibe 目录未变时直接返回（P5）
 pub fn load_agents() -> Result<Vec<crate::models::agent::Agent>, VibeError> {
     let dir = vibe_skills_dir()?;
     {
-        let guard = cache_cell().lock().unwrap();
+        let guard = lock_cache();
         if let Some(c) = guard.as_ref() {
             if c.dir == dir {
                 return Ok(c.agents.clone());
@@ -438,6 +448,6 @@ pub fn load_agents() -> Result<Vec<crate::models::agent::Agent>, VibeError> {
     }
     let config = load_config()?;
     let agents = build_agents_from_config(&config)?;
-    *cache_cell().lock().unwrap() = Some(AgentsCache { dir, agents: agents.clone() });
+    *lock_cache() = Some(AgentsCache { dir, agents: agents.clone() });
     Ok(agents)
 }

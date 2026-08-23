@@ -1,4 +1,4 @@
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use crate::errors::VibeError;
 
@@ -56,6 +56,118 @@ pub fn expand_tilde(path: &str) -> Result<PathBuf, VibeError> {
     }
 }
 
+/// vibe 库内的保留名：任何 skill 目录不得占用（与库级状态文件/目录冲突）
+pub const RESERVED_SKILL_NAMES: &[&str] = &[
+    ".trash",
+    ".sources",
+    ".vibe-config.json",
+    ".vibe-history.json",
+    ".vibe-update-checks.json",
+    ".vibe-hash-cache.json",
+    ".vibe-origin",
+];
+
+/// F21：项目根下的技能子目录约定（唯一来源）。
+/// 此前列表在 skills.rs 扫描/命令安装与 config.rs 建议三处硬编码复制。
+pub const PROJECT_SKILL_SUBDIRS: &[&str] = &[
+    ".claude/skills",
+    ".agents/skills",
+    ".codex/skills",
+    ".github/skills",
+    "skills",
+];
+
+/// 校验 skill_id 必须是纯目录名段：拒绝空、`..`、路径分隔符、绝对路径前缀，
+/// 并拒绝保留名。所有以 `skill_id` 拼接文件系统路径的命令入口都必须先经过此校验，
+/// 否则 `Path::join` 语义下（绝对路径整体替换基路径）可造成目录穿越。
+pub fn validate_skill_id(skill_id: &str) -> Result<(), VibeError> {
+    let is_plain_name = !skill_id.is_empty()
+        && !skill_id.contains("..")
+        && !skill_id.contains('/')
+        && !skill_id.contains('\\')
+        && !skill_id.contains(':')
+        && Path::new(skill_id).file_name().map(|n| n.to_string_lossy().to_string()).as_deref() == Some(skill_id);
+    if !is_plain_name {
+        return Err(VibeError::Path(format!(
+            "非法的 skill 标识（仅接受纯目录名）：{}",
+            skill_id
+        )));
+    }
+    if RESERVED_SKILL_NAMES.contains(&skill_id)
+        || skill_id.starts_with(".vibe-")
+        || skill_id.starts_with('.')
+    {
+        return Err(VibeError::Path(format!(
+            "skill 名称不允许使用保留前缀/保留名：{}",
+            skill_id
+        )));
+    }
+    Ok(())
+}
+
+/// 校验相对路径段（用于镜像同步等接受子路径的场景）：拒绝 `..` 与绝对路径。
+pub fn validate_relative_segment(what: &str, segment: &str) -> Result<(), VibeError> {
+    let path = std::path::Path::new(segment);
+    let has_parent = path
+        .components()
+        .any(|c| matches!(c, std::path::Component::ParentDir));
+    if has_parent || path.is_absolute() {
+        return Err(VibeError::Path(format!(
+            "{} 不允许包含 '..' 父目录组件或绝对路径: {}",
+            what, segment
+        )));
+    }
+    Ok(())
+}
+
+/// 校验 git clone URL：
+/// - 拒绝以 `-` 开头（会被 git 当作命令行选项注入）
+/// - 仅放行安全 scheme：https://、ssh://、git@user:host 形式，以及 http://（内网常见）
+/// - 显式拒绝 git 传输器语法 ext:: / file:: / fd:: 等（ext:: 可执行任意 shell 命令）
+pub fn validate_git_url(url: &str) -> Result<(), VibeError> {
+    let trimmed = url.trim();
+    if trimmed.is_empty() {
+        return Err(VibeError::Path("Git URL 不能为空".to_string()));
+    }
+    if trimmed.starts_with('-') {
+        return Err(VibeError::Path(format!(
+            "Git URL 不允许以 '-' 开头：{}",
+            url
+        )));
+    }
+    for transport in ["ext::", "file::", "fd::", "git::"] {
+        if trimmed.starts_with(transport) {
+            return Err(VibeError::Path(format!(
+                "不接受 git 传输器 URL（{}）：{}",
+                transport, url
+            )));
+        }
+    }
+    let allowed = trimmed.starts_with("https://")
+        || trimmed.starts_with("http://")
+        || trimmed.starts_with("ssh://")
+        || trimmed.starts_with("git@");
+    if !allowed {
+        // 允许本地绝对/相对路径 clone（folder 来源之外的合法用法），但必须不是传输器语法
+        let looks_like_path = trimmed.starts_with('/')
+            || trimmed.starts_with("./")
+            || trimmed.starts_with("../");
+        if !looks_like_path && trimmed.contains("://") {
+            return Err(VibeError::Path(format!(
+                "不支持的 Git URL 协议（仅允许 https/http/ssh）：{}",
+                url
+            )));
+        }
+        if !looks_like_path && !trimmed.contains('@') && !trimmed.contains('/') {
+            return Err(VibeError::Path(format!(
+                "无法识别的 Git URL 格式：{}",
+                url
+            )));
+        }
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -71,5 +183,34 @@ mod tests {
     fn test_expand_no_tilde() {
         let result = expand_tilde("/absolute/path").unwrap();
         assert_eq!(result.to_string_lossy(), "/absolute/path");
+    }
+
+    #[test]
+    fn test_validate_skill_id_accepts_plain() {
+        assert!(validate_skill_id("my-skill").is_ok());
+        assert!(validate_skill_id("skill_1.2").is_ok());
+    }
+
+    #[test]
+    fn test_validate_skill_id_rejects_traversal() {
+        assert!(validate_skill_id("").is_err());
+        assert!(validate_skill_id("..").is_err());
+        assert!(validate_skill_id("../../Evil").is_err());
+        assert!(validate_skill_id("a/b").is_err());
+        assert!(validate_skill_id("a\\b").is_err());
+        assert!(validate_skill_id("C:\\Temp").is_err());
+        assert!(validate_skill_id(".trash").is_err());
+        assert!(validate_skill_id(".vibe-origin").is_err());
+    }
+
+    #[test]
+    fn test_validate_git_url() {
+        assert!(validate_git_url("https://github.com/a/b.git").is_ok());
+        assert!(validate_git_url("git@github.com:a/b.git").is_ok());
+        assert!(validate_git_url("ssh://git@host/x.git").is_ok());
+        assert!(validate_git_url("-oProxyCommand=evil").is_err());
+        assert!(validate_git_url("ext::sh -c calc").is_err());
+        assert!(validate_git_url("fd::/dev/stdin").is_err());
+        assert!(validate_git_url("").is_err());
     }
 }

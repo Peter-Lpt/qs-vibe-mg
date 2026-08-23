@@ -3,7 +3,19 @@
   <head>
     <meta charset="UTF-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-    <title>QS-Vibe 管理</title>
+    <title>QS VIBE</title>
+    <!-- 主题 FOUC 修复：在 Vue 挂载前同步应用持久化主题（applyTheme 要等 onMounted，
+         深色用户此前每次启动都会先闪一帧亮色）。与 stores/app.ts 的键名/回退逻辑保持一致 -->
+    <script>
+      try {
+        var t = localStorage.getItem("vibe-theme");
+        var dark =
+          t === "dark" ||
+          ((!t || t === "system") && window.matchMedia("(prefers-color-scheme: dark)").matches);
+        document.documentElement.classList.toggle("dark", dark);
+        document.documentElement.classList.toggle("light", !dark);
+      } catch (e) {}
+    </script>
   </head>
   <body>
     <div id="app"></div>

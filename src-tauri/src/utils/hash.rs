@@ -81,6 +81,9 @@ pub fn save_hash_cache(vibe_dir: &Path, cache: &mut HashCache) {
     let merged = {
         let mut global = global_cache().lock().unwrap_or_else(|e| e.into_inner());
         global.entries.extend(cache.entries.clone());
+        // F23：对全局单例同步 retain——否则已删除路径的条目会在全局里永久留存，
+        // 每次落盘都被反复写回
+        global.entries.retain(|key, _| Path::new(key).exists());
         global.entries.clone()
     };
     let path = vibe_dir.join(CACHE_FILE);
@@ -120,6 +123,33 @@ fn dir_meta(dir: &Path) -> (u64, u64, u64) {
                     continue;
                 }
                 if let Ok(m) = entry.metadata() {
+                    // F4：entry.metadata() 是 lstat 语义（不跟随链接），而
+                    // hash_dir_recursive 的 is_dir()/read 会穿透链接读取目标内容。
+                    // 若这里不跟随，链接目标的任何改动都不影响三元组 → 缓存永久陈旧。
+                    // 因此对 symlink 条目显式跟随：目录按目录递归、文件按目标统计。
+                    if m.file_type().is_symlink() {
+                        match fs::metadata(&p) {
+                            Ok(target_meta) if target_meta.is_dir() => {
+                                walk(&p, mtime_ns, size, count);
+                            }
+                            Ok(target_meta) => {
+                                *count += 1;
+                                *size += target_meta.len();
+                                if let Ok(modified) = target_meta.modified() {
+                                    let ns = modified
+                                        .duration_since(std::time::UNIX_EPOCH)
+                                        .map(|d| d.as_nanos() as u64)
+                                        .unwrap_or(0);
+                                    if ns > *mtime_ns {
+                                        *mtime_ns = ns;
+                                    }
+                                }
+                            }
+                            // 悬空链接：hash_dir_recursive 同样读不到内容，两边一致跳过
+                            Err(_) => {}
+                        }
+                        continue;
+                    }
                     if m.is_dir() {
                         walk(&p, mtime_ns, size, count);
                     } else {

@@ -94,7 +94,8 @@
     "hide_adopted": "隱藏已認領的技能（主列表中已展示）",
     "version_badge": "外掛快取版本",
     "vendor_other": "其他來源",
-    "plugin_count": "{count} 個外掛"
+    "plugin_count": "{count} 個外掛",
+    "update_marketplace_scope": "更新此市場全部外掛 ({marketplace})"
   },
   "manage": {
     "title": "軟連結管理",
@@ -228,7 +229,7 @@
     "select_agents": "全選 Agent",
     "batch_apply": "套用到選取",
     "requires_confirm": "需確認",
-    "no_batch_actions": "所選 Agent 無可執行操作",
+    "no_batch_actions": "所選 Skill 無可執行操作",
     "batch_success": "已批次處理 {count} 個 Agent",
     "batch_result": "批次處理完成：成功 {success}，失敗 {error}",
     "conflict_paths": "衝突路徑",
@@ -333,7 +334,6 @@
     "batch_result_title": "批次操作結果",
     "batch_result_success_count": "成功",
     "batch_result_error_count": "失敗",
-    "no_batch_actions": "所選 Skill 無可執行操作",
     "batch_dry_run_title": "Dry-run 預覽",
     "batch_dry_run_counts": "執行 {execute}，連結 {link}，同步 {sync}，重連 {relink}，清理 {clean}，跳過 {skipped}，衝突 {conflict}，不可操作 {blocked}",
     "batch_panel_reason_conflict": "技能庫已有同名但內容不同的版本",
@@ -355,7 +355,7 @@
   "skills": {
     "install": "安裝 Skill",
     "delete": "刪除 Skill",
-    "delete_confirm": "確定要刪除 skill \"{name}\" 嗎？此操作不可恢復。",
+    "delete_confirm": "確定要刪除 agent 目錄中的副本 \"{name}\" 嗎？副本會先移入回收站（.trash），可手動找回。",
     "delete_library": "從技能庫刪除",
     "delete_library_confirm": "確定從技能庫刪除「{name}」嗎？會移除 ~/.vibe-skills/ 中的庫副本，並清理指向它的 Agent 連結；不會刪除 project/external 來源檔案。",
     "deleted_from_library": "已從技能庫刪除 {skill}",
@@ -388,7 +388,9 @@
     "install_target_all": "全選",
     "install_target_hint": "勾選的 Agent 將在安裝完成後自動連結該技能。",
     "install_linking": "正在連結…",
-    "install_link_failed": "安裝完成，但有 {count} 個 Agent 連結失敗"
+    "install_link_failed": "安裝完成，但有 {count} 個 Agent 連結失敗",
+    "source_deleted": "已刪除來源 {skill}",
+    "install_git_invalid": "Git URL 格式不正確，請以 https:// 、http:// 、ssh:// 或 git@ 開頭"
   },
   "agents": {
     "add": "添加 Agent",
@@ -473,7 +475,8 @@
     "action_batch_unlink": "批次取消關聯",
     "prev_page": "上一頁",
     "next_page": "下一頁",
-    "page_info": "第 {current}/{total} 頁"
+    "page_info": "第 {current}/{total} 頁",
+    "action_detach_keep_local_copy": "斷開並保留副本"
   },
   "errors": {},
   "settings": {

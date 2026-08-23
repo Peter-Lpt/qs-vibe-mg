@@ -6,6 +6,7 @@ import { useAgentsStore } from "../../stores/agents";
 import { open } from "@tauri-apps/plugin-dialog";
 import { useToast } from "../../composables/useToast";
 import { useCloseBehavior, CLOSE_BEHAVIORS } from "../../composables/useCloseBehavior";
+import { useEscapeKey } from "../../composables/useEscapeKey";
 import ConfirmDialog from "../common/ConfirmDialog.vue";
 import AgentCard from "./AgentCard.vue";
 
@@ -162,6 +163,8 @@ const showAddAgent = ref(false);
 const addAgentName = ref("");
 const addAgentPath = ref("");
 const addAgentDetectDir = ref("");
+// M13：表单校验失败不再静默 return——显示 inline 错误
+const addAgentError = ref<string | null>(null);
 const editingAgentId = ref<string | null>(null);
 
 function startAddAgent() {
@@ -169,14 +172,25 @@ function startAddAgent() {
   addAgentName.value = "";
   addAgentPath.value = "";
   addAgentDetectDir.value = "";
+  addAgentError.value = null;
 }
 
 function cancelAddAgent() {
   showAddAgent.value = false;
 }
 
+// M13：添加 Agent 弹窗此前不接 Esc（与其它弹窗行为不一致）
+useEscapeKey(() => {
+  if (showAddAgent.value) cancelAddAgent();
+});
+
 async function confirmAddAgent() {
-  if (!addAgentName.value.trim() || !addAgentPath.value.trim()) return;
+  if (!addAgentName.value.trim() || !addAgentPath.value.trim()) {
+    addAgentError.value = !addAgentName.value.trim()
+      ? t("agents.name_required")
+      : t("agents.skills_dir_required");
+    return;
+  }
   try {
     await agentsStore.addCustomAgentWithOptions(
       addAgentName.value.trim(),
@@ -239,6 +253,20 @@ async function handleSaveAgent(
   }
 }
 
+// H5：删除自定义 agent 是破坏性操作——先记录待删对象，确认后再执行
+const pendingRemoveAgent = ref<{ id: string; name: string } | null>(null);
+
+function requestRemoveAgent(agent: { id: string; name: string }) {
+  pendingRemoveAgent.value = agent;
+}
+
+async function confirmRemoveAgent() {
+  const agent = pendingRemoveAgent.value;
+  pendingRemoveAgent.value = null;
+  if (!agent) return;
+  await removeAgent(agent.id);
+}
+
 async function removeAgent(agentId: string) {
   try {
     await agentsStore.removeCustomAgent(agentId);
@@ -281,8 +309,16 @@ async function rescanAgents() {
   }
 }
 
-onMounted(() => {
+// 版本号动态获取（冗余清理：此前显示 i18n 里硬编码的 "v0.3"，与 package.json 0.3.1 漂移）
+const appVersion = ref("");
+onMounted(async () => {
   void loadProjectRoots();
+  try {
+    const { getVersion } = await import("@tauri-apps/api/app");
+    appVersion.value = `v${await getVersion()}`;
+  } catch {
+    appVersion.value = "";
+  }
 });
 
 // 启动时自动检查更新开关（U11）
@@ -313,7 +349,7 @@ async function handleAutoCheckUpdatesChange(enabled: boolean) {
         <div class="flex items-center justify-between gap-3">
           <div>
             <div class="text-xs font-medium" style="color: var(--c-text);">{{ t('settings.version_info') }}</div>
-            <div class="text-[11px] mt-1" style="color: var(--c-text-secondary);">{{ t('app.version') }}</div>
+            <div class="text-[11px] mt-1" style="color: var(--c-text-secondary);">{{ appVersion || t('app.version') }}</div>
           </div>
           <button
             class="text-[11px] px-3 py-1.5 rounded-md cursor-pointer transition-colors"
@@ -581,7 +617,7 @@ async function handleAutoCheckUpdatesChange(enabled: boolean) {
                 @cancel-edit="handleCancelEdit"
                 @save="(updates) => handleSaveAgent(agent.id, updates)"
                 @toggle-enabled="toggleAgentEnabled(agent)"
-                @remove="removeAgent(agent.id)"
+                @remove="requestRemoveAgent(agent)"
               />
             </div>
           </div>
@@ -609,6 +645,7 @@ async function handleAutoCheckUpdatesChange(enabled: boolean) {
             >&times;</button>
           </div>
           <div class="min-h-0 flex-1 overflow-y-auto p-4 space-y-2">
+            <p v-if="addAgentError" class="text-[11px]" style="color: var(--c-danger);" role="alert">{{ addAgentError }}</p>
             <input
               v-model="addAgentName"
               class="w-full px-2.5 py-2 text-xs rounded-md border outline-none transition-colors"
@@ -672,6 +709,17 @@ async function handleAutoCheckUpdatesChange(enabled: boolean) {
       :disabled="savingPath"
       @confirm="handleMigrate(true)"
       @cancel="cancelMigrate"
+    />
+
+    <!-- H5：删除自定义 agent 确认 -->
+    <ConfirmDialog
+      v-if="pendingRemoveAgent"
+      :title="t('agents.remove')"
+      :message="t('agents.remove_confirm', { name: pendingRemoveAgent.name })"
+      :confirm-text="t('agents.remove')"
+      :danger="true"
+      @confirm="confirmRemoveAgent"
+      @cancel="pendingRemoveAgent = null"
     />
   </div>
 </template>

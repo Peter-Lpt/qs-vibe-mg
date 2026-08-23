@@ -227,9 +227,14 @@ fn relink_impl(
         vibe_fs::copy_skill_dir_all(&real_source, &vibe_path)?;
     }
 
-    // 删除旧的 symlink（如果存在）
+    // 删除旧的 symlink（如果存在）；真实目录则先进 trash（M3：否则后续建链必撞
+    // LinkAlreadyExists，命令报错收场但库里已留下孤儿拷贝）
     if vibe_fs::is_link(&link_path) {
         vibe_fs::remove_symlink(&link_path)?;
+    } else if link_path.is_dir() && link_path != vibe_path {
+        trash_agent_copy(agent, &link_path, skill_id)?;
+    } else if link_path.exists() && link_path != vibe_path {
+        fs::remove_file(&link_path)?;
     }
 
     // 创建新 symlink 指向技能库
@@ -315,9 +320,45 @@ fn trash_agent_copy(agent: &Agent, target: &Path, skill_id: &str) -> Result<(), 
     match fs::rename(target, &trash_path) {
         Ok(()) => Ok(()),
         Err(rename_error) => {
-            // 跨卷（vibe 目录与 agent 目录在不同盘）时 rename 失败 → 复制 + 删除
-            copy_skill_dir_all(target, &trash_path).map_err(|_| VibeError::Io(rename_error))?;
-            fs::remove_dir_all(target)?;
+            // 跨卷（vibe 目录与 agent 目录在不同盘）时 rename 失败 → 先复制、后删源。
+            // M6：保留复制阶段的真实错误，不再被 rename 错误覆盖
+            let copy_result: Result<(), VibeError> = if target.is_dir() && !vibe_fs::is_link(target) {
+                copy_skill_dir_all(target, &trash_path)
+            } else {
+                fs::copy(target, &trash_path)
+                    .map(|_| ())
+                    .map_err(VibeError::Io)
+            };
+            if let Err(copy_error) = copy_result {
+                // 复制失败：清掉半截快照，上报两个错误的合并上下文
+                let _ = fs::remove_dir_all(&trash_path);
+                let _ = fs::remove_file(&trash_path);
+                return Err(VibeError::Path(format!(
+                    "跨卷快照失败：rename: {}；copy: {}",
+                    rename_error, copy_error
+                )));
+            }
+
+            // 复制已成功：删除源失败则回滚（删快照）保持原状并报错，
+            // 避免留下「源还在 + 快照也在」的双份状态
+            let remove_result: Result<(), VibeError> = if target.is_dir() && !vibe_fs::is_link(target) {
+                fs::remove_dir_all(target).map_err(VibeError::Io)
+            } else if vibe_fs::is_link(target) {
+                vibe_fs::remove_symlink(target)
+            } else {
+                fs::remove_file(target).map_err(VibeError::Io)
+            };
+            if let Err(remove_error) = remove_result {
+                tracing::warn!(
+                    "trash_agent_copy: 删除源失败（数据安全，已在 trash）：{}",
+                    remove_error
+                );
+                let _ = fs::remove_dir_all(&trash_path);
+                return Err(VibeError::Path(format!(
+                    "快照已建立但删除原目录失败（未做任何变更）：{}",
+                    remove_error
+                )));
+            }
             Ok(())
         }
     }
@@ -332,6 +373,7 @@ pub async fn create_link(skill_id: String, agent_id: String) -> Result<String, V
 
 fn create_link_sync(skill_id: String, agent_id: String) -> Result<String, VibeError> {
     tracing::info!("create_link: skill={}, agent={}", skill_id, agent_id);
+    crate::utils::path::validate_skill_id(&skill_id)?;
 
     let agents = load_agents()?;
     let agent = agents.iter().find(|a| a.id == agent_id).ok_or_else(|| {
@@ -373,6 +415,7 @@ fn remove_link_sync(
     source_path: Option<String>,
 ) -> Result<(), VibeError> {
     tracing::info!("remove_link: skill={}, agent={}", skill_id, agent_id);
+    crate::utils::path::validate_skill_id(&skill_id)?;
 
     let agents = load_agents()?;
     let agent = agents.iter().find(|a| a.id == agent_id).ok_or_else(|| {
@@ -420,6 +463,7 @@ fn detach_keep_local_copy_sync(
         skill_id,
         agent_id
     );
+    crate::utils::path::validate_skill_id(&skill_id)?;
 
     let agents = load_agents()?;
     let agent = agents.iter().find(|a| a.id == agent_id).ok_or_else(|| {
@@ -486,7 +530,24 @@ fn remove_agent_skill_copy_sync(
         }
     })?;
 
+    // SEC：skill_id 参与路径拼接，必须是纯目录名
+    crate::utils::path::validate_skill_id(&skill_id)?;
+
+    let original_path = source_path.clone();
     remove_agent_skill_copy_impl(&skill_id, agent, &source_path)?;
+
+    // H4：删除 agent 副本是变更操作，必须记录历史（undo 从 .trash/agent-copies 恢复）
+    if let Err(e) = record_action_with_source(
+        HistoryAction::RemoveAgentCopy,
+        &skill_id,
+        None,
+        Some(&agent_id),
+        Some("delete"),
+        Some(&original_path),
+    ) {
+        warn!("Failed to record RemoveAgentCopy action: {}", e);
+    }
+
     Ok(())
 }
 
@@ -498,6 +559,9 @@ pub async fn batch_link(skill_ids: Vec<String>, agent_id: String) -> Result<Vec<
 }
 
 fn batch_link_sync(skill_ids: Vec<String>, agent_id: String) -> Result<Vec<String>, VibeError> {
+    for id in &skill_ids {
+        crate::utils::path::validate_skill_id(id)?;
+    }
     let agents = load_agents()?;
     let agent = agents.iter().find(|a| a.id == agent_id).ok_or_else(|| {
         VibeError::AgentNotFound {
@@ -544,6 +608,9 @@ pub async fn batch_unlink(skill_ids: Vec<String>, agent_id: String) -> Result<Ve
 }
 
 fn batch_unlink_sync(skill_ids: Vec<String>, agent_id: String) -> Result<Vec<String>, VibeError> {
+    for id in &skill_ids {
+        crate::utils::path::validate_skill_id(id)?;
+    }
     let agents = load_agents()?;
     let agent = agents.iter().find(|a| a.id == agent_id).ok_or_else(|| {
         VibeError::AgentNotFound {
@@ -577,6 +644,8 @@ fn batch_unlink_sync(skill_ids: Vec<String>, agent_id: String) -> Result<Vec<Str
 }
 
 /// 将 agent 的所有 skills 层级同步到 ~/.vibe-skills/{agent_id}/
+/// 冗余清理：前端零调用，保留实现但不再注册（镜像操作不进 undo 链）
+#[allow(dead_code)]
 #[tauri::command]
 pub async fn sync_agent_to_vibe(agent_id: String) -> Result<SyncResult, VibeError> {
     tauri::async_runtime::spawn_blocking(move || sync_agent_to_vibe_sync(agent_id))
@@ -618,6 +687,8 @@ fn sync_agent_to_vibe_sync(agent_id: String) -> Result<SyncResult, VibeError> {
 }
 
 /// 将 agent 的特定分类同步到 ~/.vibe-skills/{agent_id}/{category}/
+/// 冗余清理：前端零调用，保留实现但不再注册（镜像操作不进 undo 链）
+#[allow(dead_code)]
 #[tauri::command]
 pub async fn sync_category_to_vibe(
     agent_id: String,
@@ -669,6 +740,8 @@ fn sync_category_to_vibe_sync(
 }
 
 /// 移除软连接
+/// 冗余清理：前端零调用，保留实现但不再注册
+#[allow(dead_code)]
 #[tauri::command]
 pub async fn remove_sync(agent_id: String, path: Option<String>) -> Result<(), VibeError> {
     tauri::async_runtime::spawn_blocking(move || remove_sync_sync(agent_id, path))
@@ -758,6 +831,8 @@ fn sync_directory_recursive(
 }
 
 /// 按 skill 名称列表删除目标端 symlink
+/// 冗余清理：前端零调用，保留实现但不再注册
+#[allow(dead_code)]
 #[tauri::command]
 pub async fn remove_sync_skills(
     agent_id: String,
@@ -854,6 +929,7 @@ fn sync_to_vibe_sync(
     source_path: Option<String>,
 ) -> Result<String, VibeError> {
     tracing::info!("sync_to_vibe: skill={}, agent={}, force={}", skill_id, agent_id, force);
+    crate::utils::path::validate_skill_id(&skill_id)?;
 
     let agents = load_agents()?;
     let agent = agents.iter().find(|a| a.id == agent_id).ok_or_else(|| {
@@ -898,6 +974,7 @@ fn relink_sync(
     source_path: Option<String>,
 ) -> Result<String, VibeError> {
     tracing::info!("relink: skill={}, agent={}", skill_id, agent_id);
+    crate::utils::path::validate_skill_id(&skill_id)?;
 
     let agents = load_agents()?;
     let agent = agents.iter().find(|a| a.id == agent_id).ok_or_else(|| {
@@ -941,6 +1018,7 @@ fn replace_with_library_sync(
     source_path: Option<String>,
 ) -> Result<String, VibeError> {
     tracing::info!("replace_with_library: skill={}, agent={}", skill_id, agent_id);
+    crate::utils::path::validate_skill_id(&skill_id)?;
 
     let agents = load_agents()?;
     let agent = agents.iter().find(|a| a.id == agent_id).ok_or_else(|| {
@@ -1032,6 +1110,7 @@ fn batch_skill_action_sync(
     agent_ids: Vec<String>,
     action: String,
 ) -> Result<SyncResult, VibeError> {
+    crate::utils::path::validate_skill_id(&skill_id)?;
     tracing::info!(
         "batch_skill_action: skill={}, agents={}, action={}",
         skill_id,
@@ -1066,7 +1145,9 @@ fn batch_skill_action_sync(
         let op_result: Result<LinkCreationReport, VibeError> = match action.as_str() {
             "link" => link_skill(&skill_id, agent),
             "unlink" => unlink_skill(&skill_id, agent, None).map(|_| action_report("unlink")),
-            "sync_to_vibe" => sync_to_vibe_impl(&skill_id, agent, true, None),
+            // H3：批量不再硬编码 force=true——库内已有同名不同内容时返回 Conflict，
+            // 与批量面板「冲突将失败」的确认文案保持一致（诚实失败）
+            "sync_to_vibe" => sync_to_vibe_impl(&skill_id, agent, false, None),
             "replace_with_library" => replace_with_library_impl(&skill_id, agent, None),
             "relink" => relink_impl(&skill_id, agent, None),
             "remove_dangling" => {

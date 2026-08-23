@@ -150,7 +150,7 @@ async function handleTitlebarMouseDown(event: MouseEvent) {
 .dialog-overlay {
   position: fixed;
   inset: 0;
-  z-index: 9999;
+  z-index: 50; /* L9：与全局 modal-backdrop(z-50) 同层；toast(100) 在其上 */
   display: flex;
   align-items: center;
   justify-content: center;

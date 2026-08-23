@@ -14,11 +14,13 @@ export function useToast() {
   function show(
     message: string,
     type: Toast["type"] = "success",
-    duration = 3000
+    duration?: number
   ) {
     const id = nextId++;
-    toasts.value.push({ id, type, message, duration });
-    setTimeout(() => dismiss(id), duration);
+    // L8：error 需要更长停留时间供用户阅读（此前所有类型一律 3000ms）
+    const effectiveDuration = duration ?? (type === "error" ? 6000 : 3000);
+    toasts.value.push({ id, type, message, duration: effectiveDuration });
+    setTimeout(() => dismiss(id), effectiveDuration);
   }
 
   function dismiss(id: number) {

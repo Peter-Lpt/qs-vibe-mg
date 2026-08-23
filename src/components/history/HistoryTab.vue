@@ -4,6 +4,7 @@ import { useI18n } from "vue-i18n";
 import { Link2, Unlink, Package, Download, Trash2, Undo2, Redo2, Info } from "@lucide/vue";
 import { useHistoryStore } from "../../stores/history";
 import { useSkillsStore } from "../../stores/skills";
+import { useAgentsStore } from "../../stores/agents";
 import { useToast } from "../../composables/useToast";
 import type { HistoryEntry } from "../../types";
 import ConfirmDialog from "../common/ConfirmDialog.vue";
@@ -13,6 +14,7 @@ import SkeletonCard from "../common/SkeletonCard.vue";
 const { t } = useI18n();
 const historyStore = useHistoryStore();
 const skillsStore = useSkillsStore();
+const agentsStore = useAgentsStore();
 const toast = useToast();
 
 const currentPage = ref(1);
@@ -186,8 +188,11 @@ function canRedoEntry(entry: { id: string; undone: boolean }): boolean {
 async function handleEntryUndo(entryId: string) {
   try {
     await historyStore.undoById(entryId);
-    await skillsStore.fetchSkills();
-    historyStore.updateUndoRedoState();
+    // canUndo/canRedo 已改为 computed，无需手动同步；undo 可能摘除 agent 链接，双刷
+    await Promise.all([
+      skillsStore.fetchSkills(),
+      agentsStore.fetchAgents(),
+    ]);
     toast.show(t("history.undo_success"), "success");
   } catch (e: unknown) {
     toast.show(String(e), "error");
@@ -197,8 +202,10 @@ async function handleEntryUndo(entryId: string) {
 async function handleEntryRedo(entryId: string) {
   try {
     await historyStore.redoById(entryId);
-    await skillsStore.fetchSkills();
-    historyStore.updateUndoRedoState();
+    await Promise.all([
+      skillsStore.fetchSkills(),
+      agentsStore.fetchAgents(),
+    ]);
     toast.show(t("history.redo_success"), "success");
   } catch (e: unknown) {
     toast.show(String(e), "error");
@@ -211,7 +218,6 @@ async function handleClearHistory() {
   try {
     await historyStore.clearHistory();
     await skillsStore.fetchSkills();
-    historyStore.updateUndoRedoState();
     showClearConfirm.value = false;
     toast.show(t("history.clear_success"), "success");
   } catch (e: unknown) {

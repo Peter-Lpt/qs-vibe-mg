@@ -29,7 +29,13 @@ const toastTracks: Record<Toast["type"], string> = {
 
 <template>
   <Teleport to="body">
-    <div class="fixed top-4 right-4 z-[100] flex flex-col gap-2 pointer-events-none" style="max-width: 360px;">
+    <!-- L8：aria-live 保证读屏可达；error 停留更久（useToast 已区分 duration） -->
+    <div
+      class="fixed top-4 right-4 z-[100] flex flex-col gap-2 pointer-events-none"
+      style="max-width: 360px;"
+      aria-live="polite"
+      aria-atomic="false"
+    >
       <TransitionGroup
         enter-active-class="transition duration-200 ease-out"
         leave-active-class="transition duration-150 ease-in"

@@ -27,6 +27,8 @@ pub async fn clear_history() -> Result<(), VibeError> {
 }
 
 /// 撤销最后一个操作
+/// 冗余清理：所有调用方均使用 by_id 版本（堆栈模式校验更严格），不再注册
+#[allow(dead_code)]
 #[tauri::command]
 pub async fn undo() -> Result<HistoryEntry, VibeError> {
     tauri::async_runtime::spawn_blocking(undo_sync)
@@ -46,6 +48,8 @@ fn undo_sync() -> Result<HistoryEntry, VibeError> {
 }
 
 /// 重做最后一个已撤销的操作
+/// 冗余清理：所有调用方均使用 by_id 版本，不再注册
+#[allow(dead_code)]
 #[tauri::command]
 pub async fn redo() -> Result<HistoryEntry, VibeError> {
     tauri::async_runtime::spawn_blocking(redo_sync)

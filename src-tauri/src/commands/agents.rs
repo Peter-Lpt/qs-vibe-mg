@@ -15,6 +15,8 @@ pub async fn list_agents() -> Result<Vec<Agent>, VibeError> {
         .map_err(|error| VibeError::Path(format!("list_agents task failed: {}", error)))?
 }
 
+/// 冗余清理：被 add_custom_agent_with_options 取代，前端零调用，不再注册
+#[allow(dead_code)]
 #[tauri::command]
 pub async fn add_custom_agent(name: String, skills_dir: String) -> Result<Agent, VibeError> {
     tauri::async_runtime::spawn_blocking(move || add_custom_agent_sync(name, skills_dir))

@@ -29,7 +29,7 @@ export interface BatchResultDetail {
   skillName: string;
   agentId: string;
   agentName: string;
-  status: "success" | "error";
+  status: "success" | "warning" | "error";
   message?: string;
 }
 
@@ -38,6 +38,8 @@ export interface BatchResult {
   total: number;
   success: number;
   errors: number;
+  /** M6：后端 SyncActionResult.warnings 此前被丢弃——现在进入明细展示 */
+  warnings: number;
   details: BatchResultDetail[];
 }
 
@@ -115,15 +117,18 @@ export function useBatchActions(
           );
           for (const agentId of group.agentIds) {
             const hasError = res.errors.some((e) => e.startsWith(agentId + ":"));
+            const hasWarning = res.warnings.some((w) => w.startsWith(agentId + ":"));
             details.push({
               skillId,
               skillName: getSkillName(skillId),
               agentId,
               agentName: getAgentName(agentId),
-              status: hasError ? "error" : "success",
+              status: hasError ? "error" : hasWarning ? "warning" : "success",
               message: hasError
                 ? res.errors.find((e) => e.startsWith(agentId + ":"))?.slice(agentId.length + 2)
-                : undefined,
+                : hasWarning
+                  ? res.warnings.find((w) => w.startsWith(agentId + ":"))?.slice(agentId.length + 2)
+                  : undefined,
             });
           }
         } catch (e) {
@@ -149,6 +154,7 @@ export function useBatchActions(
       total: intent.pairs.length,
       success: details.filter((d) => d.status === "success").length,
       errors: details.filter((d) => d.status === "error").length,
+      warnings: details.filter((d) => d.status === "warning").length,
       details,
     };
     result.value = batchResult;

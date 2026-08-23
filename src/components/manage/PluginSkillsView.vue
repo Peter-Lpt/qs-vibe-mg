@@ -320,19 +320,22 @@ async function handleAdopt(skillId: string) {
 }
 
 // 手动检查已认领的 plugin skills 是否有更新（强制刷新，忽略 TTL）
+// L15：改为并发执行（后端 check 本身并发语义），多插件时不再串行等待
 async function checkAllPluginUpdates() {
   checkingUpdates.value = true;
   try {
     const adoptedSkills = pluginSkills.value.filter((s) => s.adopted === true);
     const results: Record<string, { available: boolean; error?: string }> = {};
-    for (const skill of adoptedSkills) {
-      try {
-        const check = await skillsStore.checkSkillUpdate(skill.id, true); // force = true
-        results[skill.id] = { available: check.available, error: check.error };
-      } catch (e) {
-        results[skill.id] = { available: false, error: String(e) };
-      }
-    }
+    await Promise.all(
+      adoptedSkills.map(async (skill) => {
+        try {
+          const check = await skillsStore.checkSkillUpdate(skill.id, true); // force = true
+          results[skill.id] = { available: check.available, error: check.error };
+        } catch (e) {
+          results[skill.id] = { available: false, error: String(e) };
+        }
+      })
+    );
     updateResults.value = results;
     const availableCount = Object.values(results).filter((r) => r.available).length;
     if (availableCount > 0) {
@@ -614,7 +617,7 @@ onMounted(() => {
                     @click.stop="handleUpdateMarketplace(getMarketplaceName(skill)!)"
                   >
                     <RefreshCw :size="12" class="mr-1" :class="{ 'animate-spin': updatingMarketplace === getMarketplaceName(skill) }" />
-                    {{ t("plugins.update") }}
+                    {{ t("plugins.update_marketplace_scope", { marketplace: getMarketplaceName(skill) }) }}
                   </button>
                 </div>
                 <div v-if="skill.description" class="plugin-desc px-3.5 pb-3 text-[11px]" style="color: var(--c-text-secondary);">

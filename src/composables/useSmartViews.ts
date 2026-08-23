@@ -1,5 +1,5 @@
 import { computed, type ComputedRef, type Ref } from "vue";
-import type { Agent, Skill, SmartViewId, ViewId } from "../types";
+import type { Agent, Skill, SkillUpdateCheck, SmartViewId, ViewId } from "../types";
 import type { LibraryScope, ManageFilterState } from "../components/manage/manageFilters";
 import { computeFacetCounts } from "../components/manage/manageFilters";
 
@@ -50,7 +50,10 @@ export function viewToFilterPreset(view: SmartViewId): ViewFilterPreset {
 export function useSmartViews(
   skills: Ref<Skill[]> | ComputedRef<Skill[]>,
   agents: Ref<Agent[]> | ComputedRef<Agent[]>,
-  state: ComputedRef<ManageFilterState>
+  state: ComputedRef<ManageFilterState>,
+  // UI-2：必须与 useManageFilters 同参——漏传时「更新异常」筛选下
+  // matchesIssues 恒 false，视图计数归 0 而列表有内容，破坏 facet 合同
+  updateChecks?: ComputedRef<Record<string, SkillUpdateCheck>> | Ref<Record<string, SkillUpdateCheck>>
 ) {
   const viewCounts = computed<Record<SmartViewId, number>>(() => {
     // 计数语义 = "用户若切到该视图会看到什么"：
@@ -62,7 +65,7 @@ export function useSmartViews(
       libraryScope: new Set(),
     };
 
-    const facets = computeFacetCounts(skills.value, baseState, agents.value);
+    const facets = computeFacetCounts(skills.value, baseState, agents.value, updateChecks?.value);
 
     return {
       all: facets.status.all,
@@ -73,11 +76,8 @@ export function useSmartViews(
     };
   });
 
-  const attentionCount = computed(() => viewCounts.value.attention);
-
   return {
     views: SMART_VIEWS,
     viewCounts,
-    attentionCount,
   };
 }

@@ -1,6 +1,6 @@
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
 use crate::errors::VibeError;
@@ -214,10 +214,13 @@ pub fn infer_source_method_from_text(text: &str) -> Option<String> {
         || lower.contains("pnpm add")
     {
         Some(SOURCE_METHOD_NPM.to_string())
-    } else if lower.contains("claude")
-        || lower.contains("marketplace")
+    } else if lower.contains("plugin marketplace")
         || lower.contains("skill store")
-        || lower.contains("plugin marketplace")
+        // F11：裸 "claude"/"marketplace" 子串误判率过高（如 `my-claude-tools install`），
+        // 只有明确的「claude/codex + plugin install」组合才推断为 marketplace
+        || ((lower.contains("claude") || lower.contains("codex"))
+            && (lower.contains(" plugin install") || lower.contains(" plugin add")
+                || lower.contains("plugins install")))
     {
         Some(SOURCE_METHOD_MARKETPLACE.to_string())
     } else {
@@ -260,13 +263,36 @@ pub fn git_status_clean(path: &Path) -> Result<bool, VibeError> {
 }
 
 pub fn git_pull_ff_only(path: &Path) -> Result<(), VibeError> {
-    let output = Command::new("git")
+    // F9：网络操作必须有超时上限，否则一条挂网的 pull 卡死整个更新流程
+    const PULL_TIMEOUT: Duration = Duration::from_secs(120);
+
+    let mut child = Command::new("git")
         .arg("-C")
         .arg(path)
         .args(["pull", "--ff-only"])
-        .output()
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
         .map_err(VibeError::Io)?;
 
+    let started = Instant::now();
+    loop {
+        match child.try_wait().map_err(VibeError::Io)? {
+            Some(_) => break,
+            None if started.elapsed() >= PULL_TIMEOUT => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err(VibeError::Path(format!(
+                    "Git pull timed out after {}s: {}",
+                    PULL_TIMEOUT.as_secs(),
+                    path.display()
+                )));
+            }
+            None => std::thread::sleep(Duration::from_millis(100)),
+        }
+    }
+
+    let output = child.wait_with_output().map_err(VibeError::Io)?;
     if output.status.success() {
         return Ok(());
     }
@@ -298,14 +324,22 @@ pub fn run_update_command(command: &str, cwd: Option<&Path>) -> Result<(), VibeE
         cmd.current_dir(dir);
     }
 
+    // F8：接管 stdio，失败时才能把 stderr 透传给用户（此前恒空、诊断全丢）
     cmd.env("CI", "1")
         .env("NPM_CONFIG_YES", "true")
-        .env("npm_config_yes", "true");
+        .env("npm_config_yes", "true")
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
     tracing::info!(command = %command, cwd = ?cwd, timeout_seconds = SOURCE_COMMAND_TIMEOUT.as_secs(), "Running skill source command");
     let mut child = cmd.spawn().map_err(|error| {
         tracing::error!(command = %command, error = %error, "Skill source command could not start");
         VibeError::Io(error)
     })?;
+
+    // 排水线程：防止管道写满阻塞子进程，同时保留输出用于诊断
+    let stdout_handle = child.stdout.take().map(spawn_drain);
+    let stderr_handle = child.stderr.take().map(spawn_drain);
+
     let started_at = Instant::now();
     loop {
         if child.try_wait().map_err(VibeError::Io)?.is_some() {
@@ -320,19 +354,22 @@ pub fn run_update_command(command: &str, cwd: Option<&Path>) -> Result<(), VibeE
         }
         std::thread::sleep(Duration::from_millis(100));
     }
-    let output = child.wait_with_output().map_err(VibeError::Io)?;
-    if output.status.success() {
-        let stdout = String::from_utf8_lossy(&output.stdout).trim().to_string();
+    let status = child.wait().map_err(VibeError::Io)?;
+    let stdout = stdout_handle.and_then(join_drain).unwrap_or_default();
+    let stderr = stderr_handle.and_then(join_drain).unwrap_or_default();
+
+    if status.success() {
+        let stdout = String::from_utf8_lossy(&stdout).trim().to_string();
         if !stdout.is_empty() {
             tracing::debug!(command = %command, output = %stdout, "Skill source command completed");
         }
         return Ok(());
     }
 
-    let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
-    let stdout = String::from_utf8_lossy(&output.stdout).trim().to_string();
-    let detail = if !stderr.is_empty() { stderr } else { stdout };
-    tracing::warn!(command = %command, exit_code = ?output.status.code(), output = %detail, "Skill source command failed");
+    let stderr_text = String::from_utf8_lossy(&stderr).trim().to_string();
+    let stdout_text = String::from_utf8_lossy(&stdout).trim().to_string();
+    let detail = if !stderr_text.is_empty() { stderr_text } else { stdout_text };
+    tracing::warn!(command = %command, exit_code = ?status.code(), output = %detail, "Skill source command failed");
     Err(VibeError::Path(format!(
         "Update command failed for {}: {}",
         command,
@@ -342,6 +379,20 @@ pub fn run_update_command(command: &str, cwd: Option<&Path>) -> Result<(), VibeE
             detail
         }
     )))
+}
+
+/// 起线程持续排空管道，避免子进程因管道写满而阻塞
+fn spawn_drain(pipe: impl std::io::Read + Send + 'static) -> std::thread::JoinHandle<Vec<u8>> {
+    std::thread::spawn(move || {
+        let mut buf = Vec::new();
+        let mut reader = pipe;
+        let _ = std::io::Read::read_to_end(&mut reader, &mut buf);
+        buf
+    })
+}
+
+fn join_drain(handle: std::thread::JoinHandle<Vec<u8>>) -> Option<Vec<u8>> {
+    handle.join().ok()
 }
 
 pub fn refresh_git_origin(origin: &mut SkillOrigin, probe: &GitProbe) {

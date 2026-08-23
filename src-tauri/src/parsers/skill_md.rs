@@ -41,35 +41,47 @@ fn parse_frontmatter_full(
     ),
     VibeError,
 > {
-    let content = content.trim();
+    // F15：UTF-8 BOM（Windows 记事本常见）不是空白字符，trim 不会去掉，
+    // 会导致 starts_with("---") 判定失败 → 整个文件解析报错
+    let content = content.trim_start_matches('\u{feff}').trim();
 
-    // frontmatter 必须以 --- 开头
-    if !content.starts_with("---") {
+    // frontmatter 必须以 --- 开头（按行判断，容忍行尾空白）
+    if !content
+        .lines()
+        .next()
+        .map(|l| l.trim() == "---")
+        .unwrap_or(false)
+    {
         return Err(VibeError::InvalidSkillMd {
             reason: "Missing frontmatter (must start with ---)".to_string(),
         });
     }
 
-    // 找到第二个 ---
-    let after_first = &content[3..];
-    let end = after_first
-        .find("---")
-        .ok_or_else(|| VibeError::InvalidSkillMd {
+    let mut lines = content.lines();
+    lines.next(); // 跳过首行 ---
+
+    // F15：按行寻找闭合 ---，不再用子串 find——
+    // 否则 description 值里含 "---" 会提前截断 frontmatter
+    let mut yaml_lines: Vec<&str> = Vec::new();
+    let mut closed = false;
+    for line in lines.by_ref() {
+        if line.trim() == "---" {
+            closed = true;
+            break;
+        }
+        yaml_lines.push(line);
+    }
+    if !closed {
+        return Err(VibeError::InvalidSkillMd {
             reason: "Missing closing --- in frontmatter".to_string(),
-        })?;
+        });
+    }
 
-    let yaml_str = &after_first[..end].trim();
-
-    // body 是第二个 --- 之后的内容
-    let body_start = 3 + end + 3; // skip first --- + yaml + ---
-    let body = if body_start < content.len() {
-        content[body_start..].trim().to_string()
-    } else {
-        String::new()
-    };
+    let yaml_str = yaml_lines.join("\n");
+    let body: String = lines.collect::<Vec<&str>>().join("\n").trim().to_string();
 
     // 解析 YAML
-    let value: Value = serde_yaml::from_str(yaml_str).map_err(|e| VibeError::InvalidSkillMd {
+    let value: Value = serde_yaml::from_str(&yaml_str).map_err(|e| VibeError::InvalidSkillMd {
         reason: format!("YAML parse error: {}", e),
     })?;
 
@@ -161,6 +173,24 @@ name: my-skill
     fn test_parse_no_frontmatter() {
         let content = "# Just markdown";
         assert!(parse_frontmatter_full(content).is_err());
+    }
+
+    #[test]
+    fn test_parse_bom_prefixed() {
+        // F15：BOM 开头的文件应正常解析
+        let content = "\u{feff}---\nname: bom-skill\ndescription: has BOM\n---\nBody";
+        let (name, desc, _, _, _, _) = parse_frontmatter_full(content).unwrap();
+        assert_eq!(name, "bom-skill");
+        assert_eq!(desc, "has BOM");
+    }
+
+    #[test]
+    fn test_parse_dashes_inside_yaml_value() {
+        // F15：YAML 值内部的 "---" 不得截断 frontmatter
+        let content = "---\nname: dash\ndescription: a---b\n---\nBody";
+        let (name, desc, _, _, _, _) = parse_frontmatter_full(content).unwrap();
+        assert_eq!(name, "dash");
+        assert_eq!(desc, "a---b");
     }
 
     #[test]

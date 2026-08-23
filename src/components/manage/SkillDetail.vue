@@ -4,7 +4,7 @@ import { useI18n } from "vue-i18n";
 import { useSkillsStore } from "../../stores/skills";
 import { useToast } from "../../composables/useToast";
 import { useSkillActions } from "../../composables/useSkillActions";
-import { marked } from "marked";
+import { renderMarkdown } from "../../utils/markdown";
 import {
   useSkillAgentStatus,
   actionStyle,
@@ -93,7 +93,7 @@ async function loadConflictSources() {
   await Promise.all(
     conflictItems.value.map(async (it) => {
       try {
-        const html = marked.parse(await skillsStore.previewSkillAtPath(it.source.path)) as string;
+        const html = renderMarkdown(await skillsStore.previewSkillAtPath(it.source.path));
         if (seq !== conflictRequestSeq) return;
         it.content = html;
       } catch {
@@ -112,7 +112,9 @@ async function checkForUpdate(force = false) {
     updateCheck.value = null;
     return;
   }
-  // 支持 git、npx、npm、marketplace 来源的更新检测
+  // 支持 git、npx、npm、marketplace 来源的「远程」更新检测。
+  // 注意与下方 canUpdateSource 的方法集刻意不同：local-folder 无法远程检测
+  // （后端对它返回无错误的 unknown），但仍可通过 update_command 执行更新。
   const method = source.origin.method;
   const supportedMethods = ["git", "npx", "npm", "marketplace"];
   if (!supportedMethods.includes(method)) {
@@ -142,6 +144,20 @@ onMounted(() => {
 watch(
   () => props.skill.has_conflict,
   () => loadConflictSources()
+);
+// M3：refreshSkills 整体替换 skill 对象但 id 不变——只 watch has_conflict/id 会让
+// 冲突预览哈希、来源列表保持旧值。改为对 skill 对象引用本身做浅 watch。
+watch(
+  () => props.skill,
+  (next, prev) => {
+    if (next === prev) return;
+    if (props.skill.has_conflict) {
+      loadConflictSources();
+    } else if (conflictItems.value.length > 0) {
+      conflictItems.value = [];
+      selectedConflictPath.value = "";
+    }
+  }
 );
 watch(() => props.skill.id, () => {
   showMarkdownPreview.value = false;
@@ -438,7 +454,7 @@ async function toggleMarkdownPreview() {
     const markdown = source
       ? await skillsStore.previewSkillAtPath(source.path)
       : await skillsStore.previewSkill(props.skill.id);
-    markdownPreviewContent.value = marked.parse(markdown) as string;
+    markdownPreviewContent.value = renderMarkdown(markdown);
   } catch (error: unknown) {
     markdownPreviewContent.value = "";
     markdownPreviewError.value = String(error);
@@ -510,7 +526,7 @@ async function confirmDeleteProjectSource() {
   deletingProjectPath.value = source.path;
   try {
     await skillsStore.deleteProjectSource(props.skill.id, source.path);
-    toast.show(t("skills.deleted", { skill: sourceLabel(source) }), "success");
+    toast.show(t("skills.source_deleted", { skill: sourceLabel(source) }), "success");
     pendingProjectDelete.value = null;
   } catch (error: unknown) {
     toast.show(String(error), "error");
@@ -525,7 +541,7 @@ async function confirmDeleteAgentSource() {
   deletingAgentPath.value = source.path;
   try {
     await skillsStore.removeAgentSkillCopy(props.skill.id, source.from, source.path);
-    toast.show(t("skills.deleted", { skill: sourceLabel(source) }), "success");
+    toast.show(t("skills.source_deleted", { skill: sourceLabel(source) }), "success");
     pendingAgentDelete.value = null;
   } catch (error: unknown) {
     toast.show(String(error), "error");
@@ -654,6 +670,18 @@ async function runConflictResolution(selected: SkillSource) {
     toast.show(String(e), "error");
   } finally {
     resolvingPlan.value = false;
+  }
+}
+
+// M11：一键删除多个副本的保护力度不应低于单个删除——N>1 时先弹确认
+const showMultiRemoveConfirm = ref(false);
+
+function requestKeepSelectedAgentCopy() {
+  if (!selectedConflictSource.value || selectedConflictSource.value.from === "vibe-lib") return;
+  if (internalConflictRemovalSources.value.length > 1) {
+    showMultiRemoveConfirm.value = true;
+  } else {
+    void keepSelectedAgentCopy();
   }
 }
 
@@ -1044,7 +1072,7 @@ function getAgentNameFromPath(path: string): string {
                 class="text-[11px] px-2 py-1 rounded cursor-pointer transition-colors"
                 style="background: var(--c-primary); color: white;"
                 :disabled="resolvingPlan || internalConflictRemovalSources.length === 0"
-                @click.stop="keepSelectedAgentCopy"
+                @click.stop="requestKeepSelectedAgentCopy"
               >
                 {{ resolvingPlan ? "..." : t("manage.internal_conflict_keep_action") }}
               </button>
@@ -1291,6 +1319,15 @@ function getAgentNameFromPath(path: string): string {
       :danger="true"
       @confirm="confirmPendingOverwrite"
       @cancel="cancelPendingOverwrite"
+    />
+    <ConfirmDialog
+      v-if="showMultiRemoveConfirm"
+      :title="t('manage.internal_conflict_keep_action')"
+      :message="t('manage.internal_conflict_remove_others', { count: internalConflictRemovalSources.length })"
+      :confirm-text="t('skills.delete')"
+      :danger="true"
+      @confirm="showMultiRemoveConfirm = false; void keepSelectedAgentCopy()"
+      @cancel="showMultiRemoveConfirm = false"
     />
     <ConfirmDialog
       v-if="showIntentConfirm && pendingSkillIntent"

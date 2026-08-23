@@ -29,6 +29,13 @@ pub enum HistoryAction {
     Delete,
     BatchLink,
     BatchUnlink,
+    /// 删除 agent 本地真实副本（快照位于 .trash/agent-copies/{agent_id}/{skill_id}-*）
+    RemoveAgentCopy,
+    /// 删除项目作用域来源（快照位于 .trash/project-sources/{skill_id}-*）
+    DeleteProjectSource,
+    /// 更新库内技能内容（undo 恢复更新前快照，redo 不支持）；
+    /// source_path 记录更新前快照目录
+    Update,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

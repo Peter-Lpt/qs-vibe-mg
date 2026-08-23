@@ -1,7 +1,7 @@
 import { defineStore } from "pinia";
 import { computed, ref, watch } from "vue";
 import { invoke } from "@tauri-apps/api/core";
-import type { Skill, SkillIssue, SkillUpdateCheck } from "../types";
+import type { Skill, SkillUpdateCheck } from "../types";
 import { useAgentsStore } from "./agents";
 
 export interface SyncActionResult {
@@ -33,34 +33,50 @@ export const useSkillsStore = defineStore("skills", () => {
   const skills = ref<Skill[]>([]);
   const loading = ref(false);
   const error = ref<string | null>(null);
-  const issues = ref<SkillIssue[]>([]);
-  const issuesLoading = ref(false);
   const updateChecks = ref<Record<string, SkillUpdateCheck>>({});
+  // M8：plugin 计数入 store（排除已认领项），adopt/更新后可同步刷新
+  const pluginSkillsCount = ref(0);
+
+  // 竞态守卫：fetchSkills 与 refreshSkills 共用同一序号——
+  // 此前只有 refreshSkills 有守卫，慢的旧 fetchSkills 响应会覆盖新列表
+  let listRequestId = 0;
 
   async function fetchSkills() {
+    const requestId = ++listRequestId;
     loading.value = true;
     error.value = null;
     try {
-      skills.value = await invoke<Skill[]>("list_skills");
+      const result = await invoke<Skill[]>("list_skills");
+      if (requestId !== listRequestId) return;
+      skills.value = result;
       pruneUpdateChecks(new Set(skills.value.map((s) => s.id)));
     } catch (e: unknown) {
-      error.value = String(e);
+      if (requestId === listRequestId) error.value = String(e);
     } finally {
-      loading.value = false;
+      if (requestId === listRequestId) loading.value = false;
     }
   }
 
-  let refreshRequestId = 0;
   async function refreshSkills(): Promise<void> {
-    const requestId = ++refreshRequestId;
+    const requestId = ++listRequestId;
     try {
       const nextSkills = await invoke<Skill[]>("list_skills");
-      if (requestId !== refreshRequestId) return;
+      if (requestId !== listRequestId) return;
       skills.value = nextSkills;
       pruneUpdateChecks(new Set(skills.value.map((s) => s.id)));
       error.value = null;
     } catch (e: unknown) {
-      if (requestId === refreshRequestId) error.value = String(e);
+      if (requestId === listRequestId) error.value = String(e);
+    }
+  }
+
+  // M8：plugin 计数刷新（口径与 PluginSkillsView 默认视图一致——排除已认领）
+  async function refreshPluginSkillsCount() {
+    try {
+      const pluginSkills = await invoke<Skill[]>("list_plugin_skills");
+      pluginSkillsCount.value = pluginSkills.filter((s) => !s.adopted).length;
+    } catch {
+      pluginSkillsCount.value = 0;
     }
   }
 
@@ -86,17 +102,6 @@ export const useSkillsStore = defineStore("skills", () => {
     const next = { ...updateChecks.value };
     delete next[skillId];
     updateChecks.value = next;
-  }
-
-  async function fetchIssues() {
-    issuesLoading.value = true;
-    try {
-      issues.value = await invoke<SkillIssue[]>("detect_issues");
-    } catch (e: unknown) {
-      console.error("Failed to detect issues:", e);
-    } finally {
-      issuesLoading.value = false;
-    }
   }
 
   async function createLink(skillId: string, agentId: string, silent = false): Promise<string> {
@@ -126,13 +131,8 @@ export const useSkillsStore = defineStore("skills", () => {
     useAgentsStore().fetchAgents();
   }
 
-  async function installSkill(sourcePath: string, reference = false): Promise<Skill> {
-    const skill = await invoke<Skill>("install_skill", { sourcePath, reference });
-    const i = skills.value.findIndex((s) => s.id === skill.id);
-    if (i >= 0) skills.value[i] = skill;
-    else skills.value.push(skill);
-    return skill;
-  }
+  // 冗余清理：installSkill 死代码已删除——唯一安装入口是 installSkillFromSource
+  // （InstallDialog 的 folder 模式也走 sourceMode="folder"）
 
   async function installSkillFromSource(
     sourceMode: string,
@@ -144,17 +144,30 @@ export const useSkillsStore = defineStore("skills", () => {
       sourceValue,
       reference,
     });
+    // 整体替换数组引用（而非原地 push/替换），确保 App 层的 [skills, length] watch 触发
     const i = skills.value.findIndex((s) => s.id === skill.id);
-    if (i >= 0) skills.value[i] = skill;
-    else skills.value.push(skill);
+    if (i >= 0) {
+      const next = [...skills.value];
+      next[i] = skill;
+      skills.value = next;
+    } else {
+      skills.value = [...skills.value, skill];
+    }
     return skill;
   }
 
   async function updateSkill(skillId: string, force = false): Promise<Skill> {
     const skill = await invoke<Skill>("update_skill", { skillId, force });
+    // 整体替换数组引用——原地替换既不改引用也不改 length，App 的 watch 不触发，
+    // 后端已记录的 Update 历史就不会出现在历史页（4.3）
     const i = skills.value.findIndex((s) => s.id === skill.id);
-    if (i >= 0) skills.value[i] = skill;
-    else skills.value.push(skill);
+    if (i >= 0) {
+      const next = [...skills.value];
+      next[i] = skill;
+      skills.value = next;
+    } else {
+      skills.value = [...skills.value, skill];
+    }
     // 更新成功后清除旧检测结果：异常徽章立即消失，下次打开详情时重新检测
     clearUpdateCheck(skillId);
     return skill;
@@ -325,8 +338,8 @@ export const useSkillsStore = defineStore("skills", () => {
 
   async function adoptPluginSkill(skillId: string): Promise<Skill> {
     const adoptedSkill = await invoke<Skill>("adopt_plugin_skill", { skillId });
-    // 刷新 regular skills 列表以包含新认领的 skill
-    await refreshSkills();
+    // 刷新 regular skills 列表以包含新认领的 skill，并同步 plugin 计数（M8）
+    await Promise.all([refreshSkills(), refreshPluginSkillsCount()]);
     return adoptedSkill;
   }
 
@@ -334,16 +347,14 @@ export const useSkillsStore = defineStore("skills", () => {
     skills,
     loading,
     error,
-    issues,
-    issuesLoading,
+    pluginSkillsCount,
     fetchSkills,
     refreshSkills,
-    fetchIssues,
+    refreshPluginSkillsCount,
     createLink,
     removeLink,
     detachKeepLocalCopy,
     removeAgentSkillCopy,
-    installSkill,
     installSkillFromSource,
     updateSkill,
     updatePluginSkillsFromMarketplace,
@@ -352,7 +363,6 @@ export const useSkillsStore = defineStore("skills", () => {
     loadUpdateChecks,
     checkPluginUpdates,
     updateChecks,
-    updateErrors,
     updateErrorCount,
     deleteSkill,
     deleteProjectSource,

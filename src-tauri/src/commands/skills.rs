@@ -1,6 +1,6 @@
 use std::collections::HashMap;
 use std::fs;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
@@ -12,12 +12,13 @@ use crate::models::history::HistoryAction;
 use crate::models::skill::{ConflictType, Skill, SkillIssue, SkillSource, SkillUpdateCheck};
 use crate::parsers::skill_md::parse_skill_md_full;
 use crate::utils::config::{
-    build_agents_from_config, load_agents, load_config, project_skill_roots,
+    build_agents_from_config, invalidate_agents_cache, load_agents, load_config,
+    project_skill_roots,
 };
 use crate::utils::datetime;
 use crate::utils::fs as vibe_fs;
 use crate::utils::fs::{copy_dir_all, copy_skill_dir_all};
-use crate::utils::history::record_action;
+use crate::utils::history::{record_action, record_action_with_source};
 use crate::utils::origin::{
     build_command_origin, build_git_origin, build_install_origin, git_pull_ff_only, git_status_clean,
     normalize_source_method, probe_git_origin, read_skill_origin, refresh_git_origin,
@@ -54,7 +55,6 @@ fn list_skills_sync() -> Result<Vec<Skill>, VibeError> {
         &vibe_dir,
         "vibe-lib",
         &mut map,
-        false,
         0,
         &mut std::collections::HashSet::new(),
         &mut hash_cache,
@@ -71,7 +71,6 @@ fn list_skills_sync() -> Result<Vec<Skill>, VibeError> {
             agent_dir,
             &agent.id,
             &mut map,
-            false,
             0,
             &mut std::collections::HashSet::new(),
             &mut hash_cache,
@@ -89,7 +88,6 @@ fn list_skills_sync() -> Result<Vec<Skill>, VibeError> {
                 scan_path,
                 &source_id,
                 &mut map,
-                false,
                 0,
                 &mut std::collections::HashSet::new(),
                 &mut hash_cache,
@@ -112,9 +110,8 @@ fn list_skills_sync() -> Result<Vec<Skill>, VibeError> {
         .map(|(id, entry)| {
             let linked_agents = linked_agents_map.get(&id).cloned().unwrap_or_default();
 
-            // list_skills() 不再扫描 plugin marketplace，所以这里不会有 plugin sources
-            let from_plugin = false;
-            let plugin_source = None;
+            // F19：list_skills() 不再扫描 plugin marketplace，from_plugin 恒为 false，
+            // 尾部 filter 是旧「合并扫描」方案的残留——直接删除
 
             // 检测冲突：多个 source 的 content_hash 不完全相同
             // 注意：list_skills() 不再扫描 plugin marketplace，所以不会有 plugin sources
@@ -164,8 +161,8 @@ fn list_skills_sync() -> Result<Vec<Skill>, VibeError> {
                 has_dangling,
                 is_duplicate,
                 missing_name,
-                from_plugin,
-                plugin_source,
+                from_plugin: false,
+                plugin_source: None,
                 plugin_enabled: None, // regular skills 不需要这个字段
                 adopted: false,
             }
@@ -173,13 +170,7 @@ fn list_skills_sync() -> Result<Vec<Skill>, VibeError> {
         .collect();
 
     // 排序统一由前端负责（sortSkills/statusPriority），后端保持扫描原始顺序
-
-    // 分离：只返回 regular skills（非 plugin）
-    let regular_skills: Vec<Skill> = skills.into_iter()
-        .filter(|s| !s.from_plugin)
-        .collect();
-
-    Ok(regular_skills)
+    Ok(skills)
 }
 
 /// 列出所有 plugin skills（独立于 regular skills）
@@ -246,8 +237,10 @@ pub fn list_plugin_skills_sync() -> Result<Vec<Skill>, VibeError> {
                         s.from.split_once(':').map(|(_, m)| m)
                     })?;
                     match s.plugin_name.as_deref() {
-                        Some(plugin_name) => lookup_plugin_enabled_exact(enabled_map, plugin_name, marketplace)
-                            .or_else(|| lookup_plugin_enabled(enabled_map, plugin_name)),
+                        Some(plugin_name) =>
+                            // F17：仅精确匹配（{plugin}@{marketplace}）——
+                            // 模糊回退会按 HashMap 无序迭代返回任意市场的同名插件状态
+                            lookup_plugin_enabled_exact(enabled_map, plugin_name, marketplace),
                         None => None,
                     }
                 });
@@ -305,6 +298,9 @@ pub async fn adopt_plugin_skill(skill_id: String) -> Result<Skill, VibeError> {
 }
 
 fn adopt_plugin_skill_sync(skill_id: String) -> Result<Skill, VibeError> {
+    // SEC：skill_id 参与路径拼接；同时保证历史记录可被安全回放
+    crate::utils::path::validate_skill_id(&skill_id)?;
+
     let vibe_dir = vibe_skills_dir()?;
     let skill_path = vibe_dir.join(&skill_id);
 
@@ -377,6 +373,11 @@ fn adopt_plugin_skill_sync(skill_id: String) -> Result<Skill, VibeError> {
     origin.update_command = None;
     let _ = write_skill_origin(&skill_path, &origin);
 
+    // H5：认领是变更操作，记录 Install 历史（undo 走 do_delete_skill 的 trash 快照）
+    if let Err(e) = record_action(HistoryAction::Install, &skill_id, None, None) {
+        warn!("Failed to record Install (adopt) action: {}", e);
+    }
+
     // 返回新创建的 library skill
     let skills = list_skills_sync()?;
     skills.into_iter().find(|s| s.id == skill_id).ok_or_else(|| {
@@ -403,6 +404,9 @@ fn check_skill_update_sync(skill_id: String) -> Result<SkillUpdateCheck, VibeErr
 }
 
 fn check_skill_update_inner(skill_id: &str) -> Result<SkillUpdateCheck, VibeError> {
+    // SEC：skill_id 直接参与路径拼接，必须是纯目录名
+    crate::utils::path::validate_skill_id(skill_id)?;
+
     // 直接读取中心库来源记录，避免每次单技能检测都触发全量扫描
     let vibe_dir = vibe_skills_dir()?;
     let skill_path = vibe_dir.join(skill_id);
@@ -538,13 +542,25 @@ fn check_git_source_update(
         warn!(skill = %skill_id, error = %message, "Skill update check failed");
         return Ok(SkillUpdateCheck { skill_id: skill_id.to_string(), method: SOURCE_METHOD_GIT.to_string(), available: false, current_commit, remote_commit: None, checked_at, error: Some(message) });
     }
-    let remote_ref = origin.branch.as_deref().map(|branch| format!("origin/{}", branch)).unwrap_or_else(|| "origin/HEAD".to_string());
-    let remote_commit = git_output(path, &["rev-parse", &remote_ref]);
-    let error = if remote_commit.is_none() { Some(format!("Remote branch {} is not available", remote_ref)) } else { None };
+    let (remote_commit, error) = match origin.branch.as_deref() {
+        Some(branch) => {
+            let remote_ref = format!("origin/{}", branch);
+            match git_output(path, &["rev-parse", &remote_ref]) {
+                Some(commit) => (Some(commit), None),
+                None => (
+                    None,
+                    Some(format!("Remote branch {} is not available", remote_ref)),
+                ),
+            }
+        }
+        // F29：未配置跟踪分支 ≠ 检测故障——不再把「origin/HEAD 不可用」渲染成错误，
+        // 改为无错误的 unknown 状态（available=false）
+        None => (None, None),
+    };
     Ok(SkillUpdateCheck {
         skill_id: skill_id.to_string(),
         method: SOURCE_METHOD_GIT.to_string(),
-        available: current_commit.is_some() && remote_commit.is_some() && current_commit != remote_commit,
+        available: matches!((&current_commit, &remote_commit), (Some(a), Some(b)) if a != b),
         current_commit,
         remote_commit,
         checked_at,
@@ -679,6 +695,11 @@ fn extract_package_name_from_command(command: &str) -> Option<String> {
         return None;
     };
 
+    // F25：以 '-' 开头的是 npm 旗标而非包名，直接进入 `npm view <pkg>` 会构成参数注入
+    if cmd_part.starts_with('-') {
+        return None;
+    }
+
     // 去除 @scope/ 和 @version 后缀
     let name = if cmd_part.starts_with('@') {
         // scoped package: @scope/name@version → @scope/name
@@ -695,8 +716,45 @@ fn extract_package_name_from_command(command: &str) -> Option<String> {
     Some(name.to_string())
 }
 
-/// 检查 npm 包是否有更新
-/// 执行 `npm view <package> version` 获取远程最新版本
+/// 带超时地运行子进程并收集输出（F9：所有网络型子进程必须有超时上限）
+fn run_with_timeout(mut cmd: Command, timeout: Duration) -> Result<std::process::Output, VibeError> {
+    let mut child = cmd.spawn().map_err(VibeError::Io)?;
+    let started = Instant::now();
+    loop {
+        match child.try_wait().map_err(VibeError::Io)? {
+            Some(_) => break,
+            None if started.elapsed() >= timeout => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err(VibeError::Path(format!(
+                    "命令超时（{}s）",
+                    timeout.as_secs()
+                )));
+            }
+            None => std::thread::sleep(Duration::from_millis(100)),
+        }
+    }
+    child.wait_with_output().map_err(VibeError::Io)
+}
+
+/// 语义化版本比较：按数字段逐段比较；无法解析为纯数字段的退化为字符串比较。
+/// 返回 latest 是否比 current 更新（相等视为不更新）。
+fn is_newer_version(latest: &str, current: &str) -> bool {
+    fn parse_parts(v: &str) -> Option<Vec<u64>> {
+        let core = v.split(['-', '+']).next()?.trim().trim_start_matches('v');
+        if core.is_empty() || !core.chars().all(|c| c.is_ascii_digit() || c == '.') {
+            return None;
+        }
+        Some(core.split('.').filter_map(|p| p.parse::<u64>().ok()).collect())
+    }
+    match (parse_parts(latest), parse_parts(current)) {
+        (Some(a), Some(b)) => a > b,
+        // 至少一方不可解析：保持旧行为（字符串不等即提示），但相同字符串不提示
+        _ => latest != current,
+    }
+}
+
+/// 检查 npm 包是否有更新：执行 `npm view <package> version` 获取远程最新版本，
 /// 与 origin.version 比较
 fn check_npm_package_update(
     skill_id: &str,
@@ -721,23 +779,30 @@ fn check_npm_package_update(
         });
     };
 
-    // 执行 npm view <package> version
-    let output = Command::new("npm")
-        .args(["view", &package_name, "version"])
-        .env("CI", "1")
-        .env("NPM_CONFIG_YES", "true")
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .output();
+    // 执行 npm view <package> version（F9：网络操作带超时，防挂网卡死整批检测）
+    const NPM_VIEW_TIMEOUT: Duration = Duration::from_secs(30);
+    let output = run_with_timeout(
+        {
+            let mut c = Command::new("npm");
+            c.args(["view", &package_name, "version"])
+                .env("CI", "1")
+                .env("NPM_CONFIG_YES", "true")
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped());
+            c
+        },
+        NPM_VIEW_TIMEOUT,
+    );
 
     match output {
         Ok(output) if output.status.success() => {
             let latest_version = String::from_utf8_lossy(&output.stdout).trim().to_string();
             let current_version = origin.version.clone().unwrap_or_default();
 
+            // F25：语义化版本比较（数字段逐段比），仅在无法解析时退化为字符串不等
             let available = !latest_version.is_empty()
                 && !current_version.is_empty()
-                && latest_version != current_version;
+                && is_newer_version(&latest_version, &current_version);
 
             Ok(SkillUpdateCheck {
                 skill_id: skill_id.to_string(),
@@ -801,11 +866,37 @@ fn resolve_current_plugin_skill_path(origin_source_path: &Path) -> Result<std::p
         .ok_or_else(|| "无法定位插件根目录".to_string())?;
 
     let root_str = plugin_root.to_string_lossy().replace('\\', "/");
-    let is_claude = root_str.contains(".claude/plugins/cache");
+    // F22：优先按环境变量重定向后的家目录前缀判定 vendor（子串匹配只是最后兜底）
+    let is_claude = if root_str.contains(".claude/plugins/cache") {
+        true
+    } else {
+        match claude_plugins_cache_root() {
+            Some(root) => vibe_fs::normalize_path(plugin_root)
+                .starts_with(vibe_fs::normalize_path(&root)),
+            None => false,
+        }
+    };
 
     let fallback_pick = || -> Option<std::path::PathBuf> {
         pick_active_version_dirs(plugin_root).into_iter().next().map(|(_, p)| p)
     };
+
+    // F6：旧布局（plugin_root/skills/{skill}，无版本目录）——扫描支持它，
+    // resolve 也必须支持，否则同一目录「扫描说存在、认领说不存在」。
+    // 旧布局下 resolved 就是 plugin_root/skills/{skill} 本身，不再二次拼接 skills
+    let has_version_dirs = !pick_active_version_dirs(plugin_root).is_empty();
+    if !has_version_dirs {
+        let legacy = skills_dir.join(
+            origin_source_path
+                .file_name()
+                .map(|n| n.to_string_lossy().to_string())
+                .unwrap_or_default(),
+        );
+        if legacy.join("SKILL.md").exists() {
+            return Ok(legacy);
+        }
+        return Err(format!("插件已从市场卸载：{}", plugin_root.display()));
+    }
 
     let version_dir: std::path::PathBuf = if is_claude {
         match load_claude_active_versions() {
@@ -974,11 +1065,32 @@ fn update_plugin_skills_from_marketplace_sync(marketplace: String) -> Result<Vec
         };
 
         let mut origin_clone = origin.clone();
+        // H5：批量市场更新同样先快照后记账，保证可撤销
+        let pre_snapshot = if skill_path.is_dir() && !vibe_fs::is_link(&skill_path) {
+            snapshot_pre_update(&vibe_dir, &skill_path, &skill.id).ok()
+        } else {
+            None
+        };
         match update_plugin_skill(&skill_path, &skill.id, &mut origin_clone) {
             Ok(()) => {
+                if let Some(snapshot) = pre_snapshot {
+                    if let Err(e) = record_action_with_source(
+                        HistoryAction::Update,
+                        &skill.id,
+                        None,
+                        None,
+                        Some("update"),
+                        Some(&snapshot.to_string_lossy().to_string()),
+                    ) {
+                        warn!("Failed to record Update action: {}", e);
+                    }
+                }
                 updated_ids.push(skill.id.clone());
             }
             Err(e) => {
+                if let Some(snapshot) = pre_snapshot {
+                    let _ = fs::remove_dir_all(snapshot);
+                }
                 warn!(skill = %skill.id, error = %e, "Plugin skill update failed");
             }
         }
@@ -1171,6 +1283,11 @@ fn find_skill_md_recursive(
         if !path.is_dir() {
             continue;
         }
+        // F16：不跟随符号链接目录递归——agent 目录里指向外部的链接子树
+        // 会把沙箱外的 SKILL.md 读出来
+        if vibe_fs::is_link(&path) {
+            continue;
+        }
         let name = path
             .file_name()
             .map(|n| n.to_string_lossy().to_string())
@@ -1178,6 +1295,10 @@ fn find_skill_md_recursive(
         if name == skill_id {
             let skill_md = path.join("SKILL.md");
             if skill_md.exists() {
+                // 直读也守一道：目标可能在库/agent 目录之外
+                if vibe_fs::is_link(&skill_md) {
+                    continue;
+                }
                 return fs::read_to_string(&skill_md).map_err(VibeError::Io);
             }
         }
@@ -1193,6 +1314,9 @@ fn find_skill_md_recursive(
     })
 }
 
+/// 冗余清理：前端零调用（InstallDialog 全模式走 install_skill_from_source），
+/// 保留实现供潜在 CLI/测试复用，不再注册进 invoke_handler
+#[allow(dead_code)]
 #[tauri::command]
 pub async fn install_skill(source_path: String, reference: bool) -> Result<Skill, VibeError> {
     tauri::async_runtime::spawn_blocking(move || install_skill_sync(source_path, reference))
@@ -1200,6 +1324,7 @@ pub async fn install_skill(source_path: String, reference: bool) -> Result<Skill
         .map_err(|error| VibeError::Path(format!("install_skill task failed: {}", error)))?
 }
 
+#[allow(dead_code)]
 fn install_skill_sync(source_path: String, reference: bool) -> Result<Skill, VibeError> {
     install_skill_from_path(Path::new(&source_path), reference)
 }
@@ -1314,17 +1439,18 @@ fn install_skill_from_git_url_with_skill(
 }
 
 /// 在仓库中查找指定名称的 skill 目录
+/// F31：精确匹配 SKILL.md frontmatter 的 name（解析后比较），
+/// 不再用 `content.contains("name: x")`——那会命中正文或 `name: xyz`
+fn skill_md_name_matches(skill_md_path: &Path, skill_name: &str) -> bool {
+    parse_skill_md_full(skill_md_path)
+        .map(|(parsed_name, _, _, _, _, _)| parsed_name == skill_name)
+        .unwrap_or(false)
+}
+
 fn find_skill_by_name(repo_root: &Path, skill_name: &str) -> Result<std::path::PathBuf, VibeError> {
     // 先检查根目录是否就是目标 skill
-    if repo_root.join("SKILL.md").exists() {
-        // 读取 SKILL.md 检查 name 是否匹配
-        if let Ok(content) = fs::read_to_string(repo_root.join("SKILL.md")) {
-            if content.contains(&format!("name: {}", skill_name))
-                || content.contains(&format!("name: \"{}\"", skill_name))
-            {
-                return Ok(repo_root.to_path_buf());
-            }
-        }
+    if repo_root.join("SKILL.md").exists() && skill_md_name_matches(&repo_root.join("SKILL.md"), skill_name) {
+        return Ok(repo_root.to_path_buf());
     }
 
     // 递归搜索子目录
@@ -1339,15 +1465,10 @@ fn find_skill_by_name(repo_root: &Path, skill_name: &str) -> Result<std::path::P
                 if !path.is_dir() {
                     continue;
                 }
-                if path.join("SKILL.md").exists() {
-                    // 检查 name 是否匹配
-                    if let Ok(content) = fs::read_to_string(path.join("SKILL.md")) {
-                        if content.contains(&format!("name: {}", skill_name))
-                            || content.contains(&format!("name: \"{}\"", skill_name))
-                        {
-                            return Ok(path);
-                        }
-                    }
+                if path.join("SKILL.md").exists()
+                    && skill_md_name_matches(&path.join("SKILL.md"), skill_name)
+                {
+                    return Ok(path);
                 }
                 stack.push((path, depth + 1));
             }
@@ -1407,9 +1528,15 @@ fn extract_git_url_and_skill_from_skills_cli(command: &str) -> Option<(String, O
     }
     let url = if arg.starts_with("http") || arg.starts_with("git@") {
         arg.to_string()
-    } else if arg.contains('/') && !arg.contains(' ') {
-        // owner/repo 格式 → GitHub URL
-        format!("https://github.com/{}.git", arg)
+    } else if !arg.contains(' ') {
+        // F26：owner/repo 简写收紧为 `^[^/]+/[^/]+$`——
+        // `gh:owner/repo`、`gitlab:a/b` 等其它宿主格式不再误拼成 GitHub URL
+        let segs: Vec<&str> = arg.split('/').collect();
+        if segs.len() == 2 && !segs[0].is_empty() && !segs[1].is_empty() && !segs[0].contains(':') {
+            format!("https://github.com/{}.git", arg)
+        } else {
+            return None;
+        }
     } else {
         return None;
     };
@@ -1449,16 +1576,25 @@ fn ensure_non_interactive_flag(command: &str) -> String {
 
 /// 从给定路径向上查找项目根目录（包含 .git 或 package.json 的最近祖先）
 fn find_project_root_from(start: &Path) -> Option<std::path::PathBuf> {
-    let mut dir = start;
-    loop {
+    // F27：限制上溯层数并止步于用户主目录——
+    // vibe 库若恰好位于某个无关 git 仓库内，盲搜到根会把那个仓库根当作 cwd，
+    // 用户配置的 update_command 会在错误的项目上下文里执行
+    const MAX_UPWARD_STEPS: usize = 4;
+    let home = dirs::home_dir();
+    let mut dir = start.to_path_buf();
+    for _ in 0..=MAX_UPWARD_STEPS {
         if dir.join(".git").exists() || dir.join("package.json").exists() {
-            return Some(dir.to_path_buf());
+            return Some(dir);
+        }
+        if home.as_ref().is_some_and(|h| dir == *h) {
+            return None;
         }
         match dir.parent() {
-            Some(parent) => dir = parent,
+            Some(parent) => dir = parent.to_path_buf(),
             None => return None,
         }
     }
+    None
 }
 
 /// 确定外部命令的工作目录：优先使用配置的项目根目录，否则使用当前工作目录
@@ -1478,13 +1614,16 @@ fn find_command_run_cwd() -> Result<std::path::PathBuf, VibeError> {
 
 /// 在项目根目录的已知技能子目录中搜索命令安装的结果
 fn find_installed_skill_root(project_root: &Path, command: &str) -> Result<std::path::PathBuf, VibeError> {
-    let search_bases = [
-        project_root.join(".agents").join("skills"),
-        project_root.join(".claude").join("skills"),
-        project_root.join(".codex").join("skills"),
-        project_root.join(".github").join("skills"),
-        project_root.join("skills"),
-    ];
+    // F10：只认本次命令执行时间窗内新出现/新修改的目录，
+    // 避免把项目里任何「最近修改」的旧目录误当作本次安装结果并绑定 source_path
+    const TIME_WINDOW: std::time::Duration = std::time::Duration::from_secs(5);
+    let started_at = std::time::SystemTime::now();
+
+    // F21：与扫描同源的目录约定
+    let search_bases: Vec<std::path::PathBuf> = crate::utils::path::PROJECT_SKILL_SUBDIRS
+        .iter()
+        .map(|relative| project_root.join(relative))
+        .collect();
 
     // 在各候选目录中搜索包含 SKILL.md 的子目录（按修改时间倒序）
     let mut found: Vec<(std::time::SystemTime, std::path::PathBuf)> = Vec::new();
@@ -1508,11 +1647,16 @@ fn find_installed_skill_root(project_root: &Path, command: &str) -> Result<std::
     found.sort_by(|a, b| b.0.cmp(&a.0));
     found
         .into_iter()
+        .find(|(modified, _)| {
+            started_at
+                .duration_since(*modified)
+                .map(|age| age <= TIME_WINDOW)
+                .unwrap_or(true)
+        })
         .map(|(_, path)| path)
-        .next()
         .ok_or_else(|| VibeError::InvalidSkillMd {
             reason: format!(
-                "命令执行成功但未在项目目录中找到 SKILL.md。项目: {}，命令: {}",
+                "命令执行成功但未在项目目录中找到本次新生成的 SKILL.md。项目: {}，命令: {}",
                 project_root.display(),
                 command
             ),
@@ -1537,8 +1681,20 @@ fn install_skill_from_materialized_source(
     let (name, description, license, compatibility, metadata, _body) =
         parse_skill_md_full(&skill_md)?;
 
+    // SEC：frontmatter 的 name 来自不可信来源（任意仓库/文件夹），
+    // 必须按纯目录名校验，否则 join 可写出 vibe 库之外（目录穿越）
+    crate::utils::path::validate_skill_id(&name)?;
+
     let vibe_dir = vibe_skills_dir()?;
     let dest = vibe_dir.join(&name);
+
+    // 双保险：即便未来校验遗漏，最终落盘前仍确认目标在库内
+    if !vibe_fs::is_path_within(&dest, &vibe_dir) {
+        return Err(VibeError::Path(format!(
+            "拒绝安装：解析出的 skill 名称越出技能库边界：{}",
+            name
+        )));
+    }
 
     if dest.exists() {
         return Err(VibeError::SkillAlreadyExists { skill_id: name });
@@ -1651,6 +1807,9 @@ fn managed_install_source_dir(kind: &str) -> Result<std::path::PathBuf, VibeErro
 }
 
 fn clone_git_repo(url: &str, dest: &Path) -> Result<(), VibeError> {
+    // SEC：URL 白名单——拒绝 `-` 选项注入与 ext::/file::/fd:: 等 git 传输器（可执行任意命令）
+    crate::utils::path::validate_git_url(url)?;
+
     let output = Command::new("git")
         .args(["clone", "--depth", "1", url])
         .arg(dest)
@@ -1696,13 +1855,76 @@ pub async fn update_skill(skill_id: String, force: bool) -> Result<Skill, VibeEr
 }
 
 fn update_skill_sync(skill_id: String, force: bool) -> Result<Skill, VibeError> {
+    // SEC：skill_id 参与路径拼接
+    crate::utils::path::validate_skill_id(&skill_id)?;
+
     let vibe_dir = vibe_skills_dir()?;
     let skill_path = vibe_dir.join(&skill_id);
     if !skill_path.exists() && !vibe_fs::is_link(&skill_path) {
         return Err(VibeError::SkillNotFound { skill_id });
     }
 
-    let mut origin = read_skill_origin(&skill_path).ok_or_else(|| {
+    // H5：更新前快照库内内容（仅真实目录；链接指向源仓库，pull 即其自身历史）
+    // 快照目录作为 Update 历史的 source_path，undo 时恢复
+    let pre_update_snapshot = if skill_path.is_dir() && !vibe_fs::is_link(&skill_path) {
+        Some(snapshot_pre_update(&vibe_dir, &skill_path, &skill_id)?)
+    } else {
+        None
+    };
+
+    let result = apply_skill_update(&skill_path, &skill_id, force);
+    match (&result, &pre_update_snapshot) {
+        (Ok(()), Some(snapshot)) => {
+            if let Err(e) = record_action_with_source(
+                HistoryAction::Update,
+                &skill_id,
+                None,
+                None,
+                Some("update"),
+                Some(&snapshot.to_string_lossy().to_string()),
+            ) {
+                warn!("Failed to record Update action: {}", e);
+            }
+        }
+        (Err(_), Some(snapshot)) => {
+            // 更新失败：清理预快照，避免 trash 无谓增长
+            let _ = fs::remove_dir_all(snapshot);
+        }
+        _ => {}
+    }
+    result?;
+
+    list_skills_sync()?
+        .into_iter()
+        .find(|skill| skill.id == skill_id)
+        .ok_or(VibeError::SkillNotFound { skill_id })
+}
+
+/// 把技能当前内容快照到 .trash/pre-update/{id}-{stamp}（H5：让更新可撤销）
+fn snapshot_pre_update(vibe_dir: &Path, skill_path: &Path, skill_id: &str) -> Result<PathBuf, VibeError> {
+    let trash_root = vibe_dir.join(".trash").join("pre-update");
+    fs::create_dir_all(&trash_root)?;
+    let stamp = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis())
+        .unwrap_or(0);
+    let mut dest = trash_root.join(format!("{}-{}", skill_id, stamp));
+    let mut suffix = 1;
+    while dest.exists() {
+        dest = trash_root.join(format!("{}-{}-{}", skill_id, stamp, suffix));
+        suffix += 1;
+    }
+    copy_dir_all(skill_path, &dest)?;
+    Ok(dest)
+}
+
+/// 按 origin.method 分发真正的更新动作（从 update_skill_sync 抽出以便包裹快照/记账）
+fn apply_skill_update(
+    skill_path: &Path,
+    skill_id: &str,
+    force: bool,
+) -> Result<(), VibeError> {
+    let mut origin = read_skill_origin(skill_path).ok_or_else(|| {
         VibeError::Path(format!(
             "Skill {} 缺少来源记录，无法自动更新",
             skill_path.display()
@@ -1711,7 +1933,7 @@ fn update_skill_sync(skill_id: String, force: bool) -> Result<Skill, VibeError> 
 
     let method = normalize_source_method(&origin.method);
     match method.as_str() {
-        SOURCE_METHOD_GIT => update_from_git_source(&skill_path, &skill_id, &mut origin, force)?,
+        SOURCE_METHOD_GIT => update_from_git_source(skill_path, skill_id, &mut origin, force),
         SOURCE_METHOD_LOCAL_FOLDER => {
             let Some(source_path) = origin.source_path.clone() else {
                 return Err(VibeError::Path(format!(
@@ -1721,13 +1943,13 @@ fn update_skill_sync(skill_id: String, force: bool) -> Result<Skill, VibeError> 
             };
             let source_path = Path::new(&source_path);
             if probe_git_origin(source_path).is_some() {
-                update_from_git_source(&skill_path, &skill_id, &mut origin, force)?;
+                update_from_git_source(source_path, skill_id, &mut origin, force)
             } else if origin
                 .update_command
                 .as_ref()
                 .is_some_and(|cmd| !cmd.trim().is_empty())
             {
-                update_from_command_source(&skill_path, &skill_id, &mut origin)?;
+                update_from_command_source(skill_path, skill_id, &mut origin)
             } else {
                 return Err(VibeError::Path(format!(
                     "Skill {} 是本地目录安装，当前只能手动重新安装或切换到 Git 来源",
@@ -1741,7 +1963,7 @@ fn update_skill_sync(skill_id: String, force: bool) -> Result<Skill, VibeError> 
                 .as_ref()
                 .is_some_and(|cmd| !cmd.trim().is_empty())
             {
-                update_from_command_source(&skill_path, &skill_id, &mut origin)?;
+                update_from_command_source(skill_path, skill_id, &mut origin)
             } else {
                 return Err(VibeError::Path(format!(
                     "Skill {} 当前来源为 {}，暂不支持自动更新，请重新安装或重装来源包",
@@ -1750,20 +1972,14 @@ fn update_skill_sync(skill_id: String, force: bool) -> Result<Skill, VibeError> 
             }
         }
         SOURCE_METHOD_MARKETPLACE => {
-            update_plugin_skill(&skill_path, &skill_id, &mut origin)?;
+            update_plugin_skill(skill_path, skill_id, &mut origin)?;
+            Ok(())
         }
-        _ => {
-            return Err(VibeError::Path(format!(
-                "Skill {} 来源未知，无法自动更新",
-                skill_id
-            )));
-        }
+        _ => Err(VibeError::Path(format!(
+            "Skill {} 来源未知，无法自动更新",
+            skill_id
+        ))),
     }
-
-    list_skills_sync()?
-        .into_iter()
-        .find(|skill| skill.id == skill_id)
-        .ok_or(VibeError::SkillNotFound { skill_id })
 }
 
 fn update_from_git_source(
@@ -1907,8 +2123,28 @@ pub async fn delete_library_skill(skill_id: String) -> Result<(), VibeError> {
 }
 
 fn delete_library_skill_sync(skill_id: String) -> Result<(), VibeError> {
+    // SEC：skill_id 直接参与路径拼接，必须是纯目录名（防 `..`/绝对路径穿越删除）
+    crate::utils::path::validate_skill_id(&skill_id)?;
+
     let vibe_dir = vibe_skills_dir()?;
     let skill_path = vibe_dir.join(&skill_id);
+
+    // F28：悬空链接（目标已删）也要允许删除——只摘链接、跳过 trash 快照
+    if !skill_path.exists() && vibe_fs::is_link(&skill_path) {
+        let _ = vibe_fs::remove_symlink(&skill_path);
+        let agents = load_agents()?;
+        for agent in &agents {
+            let link_path = Path::new(&agent.skills_dir).join(&skill_id);
+            if vibe_fs::is_link(&link_path) {
+                let _ = vibe_fs::remove_symlink(&link_path);
+            }
+        }
+        invalidate_agents_cache();
+        if let Err(e) = record_action(HistoryAction::Delete, &skill_id, None, None) {
+            warn!("Failed to record Delete action: {}", e);
+        }
+        return Ok(());
+    }
 
     if !skill_path.exists() {
         return Err(VibeError::SkillNotFound { skill_id });
@@ -1936,6 +2172,8 @@ fn delete_library_skill_sync(skill_id: String) -> Result<(), VibeError> {
             let _ = vibe_fs::remove_symlink(&link_path);
         }
     }
+    // M1：摘除全部 agent 链接后同步失效 agents 缓存，否则 linked_skills 过期
+    invalidate_agents_cache();
 
     fs::remove_dir_all(&skill_path)?;
 
@@ -1956,6 +2194,9 @@ pub async fn delete_project_source(skill_id: String, source_path: String) -> Res
 }
 
 fn delete_project_source_sync(skill_id: &str, source_path: &str) -> Result<(), VibeError> {
+    // SEC：skill_id 参与路径拼接与历史回放
+    crate::utils::path::validate_skill_id(skill_id)?;
+
     // 1. 路径沙箱：仅允许删除配置的项目根下的 skill 目录
     let config = load_config()?;
     let target = Path::new(source_path);
@@ -1984,6 +2225,19 @@ fn delete_project_source_sync(skill_id: &str, source_path: &str) -> Result<(), V
 
     // 3. 移入 trash（可恢复）
     trash_project_source(target, skill_id)?;
+
+    // H5：记录历史（undo 从 .trash/project-sources/{id}-* 恢复到原路径）
+    if let Err(e) = record_action_with_source(
+        HistoryAction::DeleteProjectSource,
+        skill_id,
+        None,
+        None,
+        Some("delete"),
+        Some(source_path),
+    ) {
+        warn!("Failed to record DeleteProjectSource action: {}", e);
+    }
+
     Ok(())
 }
 
@@ -2006,7 +2260,14 @@ fn trash_project_source(target: &Path, skill_id: &str) -> Result<(), VibeError> 
     match fs::rename(target, &trash_path) {
         Ok(()) => Ok(()),
         Err(rename_error) => {
-            copy_skill_dir_all(target, &trash_path).map_err(|_| VibeError::Io(rename_error))?;
+            // 跨卷退化：先复制、后删源；M6：保留复制阶段真实错误上下文
+            copy_skill_dir_all(target, &trash_path).map_err(|copy_error| {
+                let _ = fs::remove_dir_all(&trash_path);
+                VibeError::Path(format!(
+                    "跨卷快照失败：rename: {}；copy: {}",
+                    rename_error, copy_error
+                ))
+            })?;
             fs::remove_dir_all(target)?;
             Ok(())
         }
@@ -2026,6 +2287,21 @@ pub fn restore_from_trash(skill_id: &str) -> Result<(), VibeError> {
         )));
     }
 
+    // M4：目标已存在时（用户删除后重建过同名目录）先把现目录归档，
+    // 避免与旧快照「合并」成杂交体后销毁唯一快照、无法二次仲裁
+    if restore_to.exists() || vibe_fs::is_link(&restore_to) {
+        let stamp = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_millis())
+            .unwrap_or(0);
+        let archived = vibe_dir.join(format!("{}.pre-restore-{}", skill_id, stamp));
+        if vibe_fs::is_link(&restore_to) {
+            vibe_fs::remove_symlink(&restore_to)?;
+        } else {
+            fs::rename(&restore_to, &archived)?;
+        }
+    }
+
     copy_dir_all(&trash_dir, &restore_to)?;
     fs::remove_dir_all(&trash_dir)?;
 
@@ -2036,15 +2312,24 @@ pub fn restore_from_trash(skill_id: &str) -> Result<(), VibeError> {
 pub fn move_to_trash(skill_id: &str) -> Result<(), VibeError> {
     let vibe_dir = vibe_skills_dir()?;
     let skill_path = vibe_dir.join(skill_id);
-    let trash_dir = vibe_dir.join(".trash").join(skill_id);
+    let trash_root = vibe_dir.join(".trash");
+    let trash_dir = trash_root.join(skill_id);
 
     if !skill_path.exists() {
         return Ok(());
     }
 
+    // M5：与 delete_library_skill_sync 的 stale 归档策略对齐——
+    // 无条件销毁既有快照会让 Delete→undo→改动→redo 链路丢失可恢复内容
     if trash_dir.exists() {
-        fs::remove_dir_all(&trash_dir)?;
+        let stamp = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_millis())
+            .unwrap_or(0);
+        let stale = trash_root.join(format!("{}_{}_stale", skill_id, stamp));
+        fs::rename(&trash_dir, &stale)?;
     }
+    fs::create_dir_all(&trash_root)?;
     copy_dir_all(&skill_path, &trash_dir)?;
     fs::remove_dir_all(&skill_path)?;
 
@@ -2095,13 +2380,8 @@ fn scan_project_sources(
 
     for root in project_skill_roots(&config) {
         let root_id = format!("project:{}", root.to_string_lossy().replace('\\', "/"));
-        for relative in [
-            ".claude/skills",
-            ".agents/skills",
-            ".codex/skills",
-            ".github/skills",
-            "skills",
-        ] {
+        // F21：目录列表统一取 PROJECT_SKILL_SUBDIRS 常量
+        for relative in crate::utils::path::PROJECT_SKILL_SUBDIRS {
             let skill_root = root.join(relative);
             if !skill_root.exists() || !skill_root.is_dir() {
                 continue;
@@ -2111,7 +2391,6 @@ fn scan_project_sources(
                 &skill_root,
                 &root_id,
                 map,
-                false,
                 0,
                 &mut std::collections::HashSet::new(),
                 hash_cache,
@@ -2179,22 +2458,9 @@ fn read_codex_plugin_enabled() -> Result<HashMap<String, bool>, VibeError> {
     Ok(result)
 }
 
-/// 从预读的启用映射中查找插件状态（M9：避免每个 plugin 重读配置文件）
-/// 返回 Some(true) = 已启用, Some(false) = 已禁用, None = 未配置
-fn lookup_plugin_enabled(enabled_map: &HashMap<String, bool>, plugin_name: &str) -> Option<bool> {
-    for (key, enabled) in enabled_map {
-        if let Some(at_pos) = key.find('@') {
-            if &key[..at_pos] == plugin_name {
-                return Some(*enabled);
-            }
-        }
-    }
-    None
-}
-
 /// 按完整配置键 "{plugin}@{marketplace}" 精确匹配插件启用状态。
-/// 优先于 lookup_plugin_enabled 使用：市场名与插件名不同时（如 ruflo-core@ruflo）
-/// 只有精确匹配才可靠。
+/// （F17：模糊匹配已移除——市场名与插件名不同时（如 ruflo-core@ruflo）只有精确匹配才可靠，
+/// 旧模糊回退会按 HashMap 无序迭代返回任意市场的同名插件状态。）
 fn lookup_plugin_enabled_exact(
     enabled_map: &HashMap<String, bool>,
     plugin_name: &str,
@@ -2213,18 +2479,34 @@ fn scan_plugin_marketplace_skills(
     map: &mut HashMap<String, SkillEntry>,
     hash_cache: &mut crate::utils::hash::HashCache,
 ) -> Result<(), VibeError> {
-    let home_dir = dirs::home_dir().ok_or_else(|| VibeError::Path("Home directory not found".to_string()))?;
+    // F22：尊重 CLAUDE_CONFIG_DIR / CODEX_HOME 环境变量重定向（缺省回退家目录）
+    let claude_home = std::env::var_os("CLAUDE_CONFIG_DIR")
+        .map(PathBuf::from)
+        .or_else(|| dirs::home_dir().map(|h| h.join(".claude")))
+        .ok_or_else(|| VibeError::Path("Home directory not found".to_string()))?;
+    let codex_home = std::env::var_os("CODEX_HOME")
+        .map(PathBuf::from)
+        .or_else(|| dirs::home_dir().map(|h| h.join(".codex")))
+        .ok_or_else(|| VibeError::Path("Home directory not found".to_string()))?;
 
     // 扫描 Claude Plugin（优先使用官方 installed_plugins.json 确定活跃版本）
-    let claude_plugins_dir = home_dir.join(".claude").join("plugins").join("cache");
+    let claude_plugins_dir = claude_home.join("plugins").join("cache");
     let claude_active = load_claude_active_versions();
     scan_plugin_directory(&claude_plugins_dir, "claude-plugin", "claude", claude_active.as_ref(), map, hash_cache)?;
 
     // 扫描 Codex Plugin
-    let codex_plugins_dir = home_dir.join(".codex").join("plugins").join("cache");
+    let codex_plugins_dir = codex_home.join("plugins").join("cache");
     scan_plugin_directory(&codex_plugins_dir, "codex-plugin", "codex", None, map, hash_cache)?;
 
     Ok(())
+}
+
+/// F22：环境变量重定向后的 Claude 插件缓存根（用于 vendor 前缀判定）
+fn claude_plugins_cache_root() -> Option<std::path::PathBuf> {
+    let home = std::env::var_os("CLAUDE_CONFIG_DIR")
+        .map(PathBuf::from)
+        .or_else(|| dirs::home_dir().map(|h| h.join(".claude")))?;
+    Some(home.join("plugins").join("cache"))
 }
 
 /// 插件扫描上下文：让 scan_directory 能为 SkillSource 填充插件身份信息
@@ -2256,8 +2538,11 @@ struct ClaudePluginInstallEntry {
 /// 返回 Map<插件根目录(cache/{marketplace}/{plugin}), 活跃版本目录>。
 /// 文件缺失或解析失败时返回 None（调用方退回到「选最高版本」的启发式）。
 fn load_claude_active_versions() -> Option<HashMap<std::path::PathBuf, std::path::PathBuf>> {
-    let home_dir = dirs::home_dir()?;
-    let path = home_dir.join(".claude").join("plugins").join("installed_plugins.json");
+    // F22：与扫描一致，尊重 CLAUDE_CONFIG_DIR 重定向
+    let claude_home = std::env::var_os("CLAUDE_CONFIG_DIR")
+        .map(PathBuf::from)
+        .or_else(|| dirs::home_dir().map(|h| h.join(".claude")))?;
+    let path = claude_home.join("plugins").join("installed_plugins.json");
     let content = fs::read_to_string(path).ok()?;
     let parsed: ClaudeInstalledPluginsFile = serde_json::from_str(&content).ok()?;
     let mut result = HashMap::new();
@@ -2337,7 +2622,22 @@ fn pick_active_version_dirs(plugin_root: &Path) -> Vec<(String, std::path::PathB
     if candidates.is_empty() {
         return Vec::new();
     }
-    candidates.sort_by(|a, b| compare_version_strings(&a.0, &b.0));
+    // F5：同为文本标记（local/latest/SHA…）时字典序不可靠（"local" > "latest"），
+    // 改按目录 mtime 取最近写入者；纯数字段比较仍优先
+    candidates.sort_by(|a, b| {
+        let a_text = !a.0.chars().next().map(|c| c.is_ascii_digit()).unwrap_or(false);
+        let b_text = !b.0.chars().next().map(|c| c.is_ascii_digit()).unwrap_or(false);
+        if a_text && b_text {
+            let am = fs::metadata(&a.1).and_then(|m| m.modified()).ok();
+            let bm = fs::metadata(&b.1).and_then(|m| m.modified()).ok();
+            match (am, bm) {
+                (Some(x), Some(y)) => x.cmp(&y),
+                _ => compare_version_strings(&a.0, &b.0),
+            }
+        } else {
+            compare_version_strings(&a.0, &b.0)
+        }
+    });
     // 只保留最高版本；同目录名不会重复
     vec![candidates.pop().expect("candidates 非空")]
 }
@@ -2359,8 +2659,19 @@ fn scan_plugin_directory(
     }
 
     // 遍历第一层目录（marketplace）
-    for first_level_entry in fs::read_dir(plugins_dir)? {
-        let first_level_entry = first_level_entry?;
+    // F14：单个目录读取失败（权限等）只降级为警告，不绑架整次扫描
+    let Ok(first_level_iter) = fs::read_dir(plugins_dir) else {
+        tracing::warn!("插件市场目录不可读，跳过：{}", plugins_dir.display());
+        return Ok(());
+    };
+    for first_level_entry in first_level_iter {
+        let first_level_entry = match first_level_entry {
+            Ok(e) => e,
+            Err(e) => {
+                tracing::warn!("插件市场目录条目读取失败，跳过：{}", e);
+                continue;
+            }
+        };
         let first_level_path = first_level_entry.path();
         if !first_level_path.is_dir() {
             continue;
@@ -2373,9 +2684,19 @@ fn scan_plugin_directory(
             continue;
         }
 
-        // 遍历第二层目录（plugin-name）
-        for second_level_entry in fs::read_dir(&first_level_path)? {
-            let second_level_entry = second_level_entry?;
+        // 遍历第二层目录（plugin-name）——F14：读取失败降级为警告继续
+        let Ok(second_level_iter) = fs::read_dir(&first_level_path) else {
+            tracing::warn!("插件目录不可读，跳过：{}", first_level_path.display());
+            continue;
+        };
+        for second_level_entry in second_level_iter {
+            let second_level_entry = match second_level_entry {
+                Ok(e) => e,
+                Err(e) => {
+                    tracing::warn!("插件目录条目读取失败，跳过：{}", e);
+                    continue;
+                }
+            };
             let second_level_path = second_level_entry.path();
             if !second_level_path.is_dir() {
                 continue;
@@ -2409,7 +2730,6 @@ fn scan_plugin_directory(
                     &skills_dir,
                     &ctx.from_id,
                     map,
-                    false,
                     0,
                     &mut std::collections::HashSet::new(),
                     hash_cache,
@@ -2452,7 +2772,6 @@ fn scan_plugin_directory(
                     &skills_dir,
                     &ctx.from_id,
                     map,
-                    false,
                     0,
                     &mut std::collections::HashSet::new(),
                     hash_cache,
@@ -2467,14 +2786,12 @@ fn scan_plugin_directory(
 }
 
 /// 递归扫描目录，找到所有包含 SKILL.md 的子目录
-/// symlink_only=true 时跳过真实文件（仅扫描 symlink/junction）
 /// plugin_ctx 非 None 时表示处于插件市场缓存内，SkillSource 会携带插件身份信息
 #[allow(clippy::too_many_arguments)]
 fn scan_directory(
     dir: &Path,
     source_id: &str,
     map: &mut HashMap<String, SkillEntry>,
-    symlink_only: bool,
     depth: usize,
     visited: &mut std::collections::HashSet<std::path::PathBuf>,
     hash_cache: &mut crate::utils::hash::HashCache,
@@ -2489,8 +2806,20 @@ fn scan_directory(
         return Ok(());
     }
 
-    for entry in fs::read_dir(dir)? {
-        let entry = entry?;
+    // F14：目录不可读时降级为警告（一个权限受限的 agent/项目目录
+    // 不应让整次 list_skills 失败、全部技能不可见）
+    let Ok(read_iter) = fs::read_dir(dir) else {
+        tracing::warn!("scan_directory: 目录不可读，跳过：{}（source={}）", dir.display(), source_id);
+        return Ok(());
+    };
+    for entry in read_iter {
+        let entry = match entry {
+            Ok(e) => e,
+            Err(e) => {
+                tracing::warn!("scan_directory: 条目读取失败，跳过：{}", e);
+                continue;
+            }
+        };
         let path = entry.path();
 
         if !path.is_dir() && !vibe_fs::is_link(&path) {
@@ -2582,10 +2911,8 @@ fn scan_directory(
 
         let skill_md_path = path.join("SKILL.md");
         if skill_md_path.exists() {
-            // agent 目录：只保留 symlink，跳过真实文件
-            if symlink_only && !is_link {
-                continue;
-            }
+            // F18：symlink_only 参数恒为 false（6 个调用点全部传 false），
+            // 死分支已删除——agent 目录的真实副本由上层语义决定是否保留
 
             let (name, description, license, compatibility, metadata, _body) =
                 parse_skill_md_full(&skill_md_path).unwrap_or_else(|_| {
@@ -2640,7 +2967,6 @@ fn scan_directory(
                 &path,
                 source_id,
                 map,
-                symlink_only,
                 depth + 1,
                 visited,
                 hash_cache,

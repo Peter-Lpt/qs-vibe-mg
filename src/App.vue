@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, onMounted, onUnmounted, ref, watch } from "vue";
+import { computed, onMounted, onUnmounted, watch } from "vue";
 import { useI18n } from "vue-i18n";
 import { getCurrentWindow } from "@tauri-apps/api/window";
 import { useAgentsStore } from "./stores/agents";
@@ -9,7 +9,7 @@ import { useAppStore } from "./stores/app";
 import { useToast } from "./composables/useToast";
 import { useSmartViews } from "./composables/useSmartViews";
 import { useManageFilters } from "./components/manage/manageFilters";
-import type { SmartViewId, Skill } from "./types";
+import type { SmartViewId } from "./types";
 import AppLayout from "./components/layout/AppLayout.vue";
 import AppSidebar from "./components/layout/AppSidebar.vue";
 import SkillsView from "./components/manage/SkillsView.vue";
@@ -36,18 +36,13 @@ const skillsViewId = computed<SmartViewId>(() =>
 );
 const updateChecks = computed(() => skillsStore.updateChecks);
 const filterModel = useManageFilters(skillList, detectedAgents, updateChecks);
-const { viewCounts } = useSmartViews(skillList, detectedAgents, filterModel.state);
+// UI-2：视图计数必须与 filterModel 同参传入 updateChecks——
+// 否则激活「更新异常」筛选时 matchesIssues 恒 false，四个视图计数同时归 0 而列表有内容
+const { viewCounts } = useSmartViews(skillList, detectedAgents, filterModel.state, updateChecks);
 
-// ── Plugin skills 计数 ──
-const pluginSkillsCount = ref(0);
-async function fetchPluginSkillsCount() {
-  try {
-    const pluginSkills: Skill[] = await skillsStore.fetchPluginSkills();
-    pluginSkillsCount.value = pluginSkills.length;
-  } catch {
-    pluginSkillsCount.value = 0;
-  }
-}
+// ── Plugin skills 计数（M8：排除已认领项，与 PluginSkillsView 默认展示口径一致；
+//     计数移入 store，认领/更新后可刷新） ──
+const pluginSkillsCount = computed(() => skillsStore.pluginSkillsCount);
 
 // 合并视图计数（包含 plugin 计数）
 const mergedViewCounts = computed(() => ({
@@ -73,6 +68,10 @@ watch(
 );
 
 function handleGlobalKeydown(e: KeyboardEvent) {
+  // L1：与 Ctrl+Z 同样排除可编辑目标——输入框内按 Ctrl+1/2 不应切走视图
+  // （KeepAlive 下切换视图会让弹窗悬留在新视图之上）
+  if (isEditableTarget(e.target)) return;
+
   // Ctrl/Cmd+1: 返回技能库（恢复上次子视图）
   if ((e.ctrlKey || e.metaKey) && !e.shiftKey && e.key === "1") {
     e.preventDefault();
@@ -96,10 +95,8 @@ function handleGlobalKeydown(e: KeyboardEvent) {
   ) {
     e.preventDefault();
     if (historyStore.canUndo && historyStore.latestUndoableId) {
-      historyStore.undoById(historyStore.latestUndoableId);
-      skillsStore.fetchSkills();
-      historyStore.updateUndoRedoState();
-      toast.show(t("history.undo_success"), "success");
+      // H4：必须 await——否则 fetchSkills 与后端 undo 竞态、失败也弹成功 toast
+      handleUndoRedo("undo");
     }
     return;
   }
@@ -114,12 +111,29 @@ function handleGlobalKeydown(e: KeyboardEvent) {
   ) {
     e.preventDefault();
     if (historyStore.canRedo && historyStore.latestRedoableId) {
-      historyStore.redoById(historyStore.latestRedoableId);
-      skillsStore.fetchSkills();
-      historyStore.updateUndoRedoState();
-      toast.show(t("history.redo_success"), "success");
+      handleUndoRedo("redo");
     }
     return;
+  }
+}
+
+/** 统一执行撤销/重做：await 化 + 失败 toast + 列表/agent/历史状态同步 */
+async function handleUndoRedo(kind: "undo" | "redo") {
+  const id = kind === "undo" ? historyStore.latestUndoableId : historyStore.latestRedoableId;
+  if (!id) return;
+  try {
+    if (kind === "undo") {
+      await historyStore.undoById(id);
+      toast.show(t("history.undo_success"), "success");
+    } else {
+      await historyStore.redoById(id);
+      toast.show(t("history.redo_success"), "success");
+    }
+    // 与其余变更路径保持双刷惯例（undo 可能摘除/重建 agent 链接）
+    await Promise.all([skillsStore.fetchSkills(), agentsStore.fetchAgents()]);
+    await historyStore.fetchHistory();
+  } catch (error: unknown) {
+    toast.show(String(error), "error");
   }
 }
 
@@ -166,10 +180,10 @@ onMounted(async () => {
   }
   await agentsStore.fetchAgents();
   await skillsStore.fetchSkills();
-  await skillsStore.fetchIssues();
-  await fetchPluginSkillsCount();
+  // 冗余清理：fetchIssues 管道已删除——detect_issues 结果无任何组件消费，
+  // 问题展示全部走实时派生（has_conflict/has_dangling + manageFilters facet）
+  await skillsStore.refreshPluginSkillsCount();
   await historyStore.fetchHistory();
-  historyStore.updateUndoRedoState();
   document.addEventListener("keydown", handleGlobalKeydown);
   document.addEventListener("contextmenu", handleGlobalContextMenu);
   unlistenResize = await appWindow.onResized(() => {

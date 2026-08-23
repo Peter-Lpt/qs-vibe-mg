@@ -55,7 +55,7 @@ $env:CARGO_HOME = "D:\environment\rust\.cargo"
 - `settings/`：`SettingsPage.vue`（含内联的自定义 Agent 增删改）。
 - `common/`：`ConfirmDialog`、`EmptyState`、`SkeletonCard`、`ToastContainer`。
 
-**组合式函数（`src/composables/`）**：`useToast`（轻提示）、`useSkillActions`、`useSkillAgentStatus`、`skillActionRegistry`（动作注册表）、`useBatchActions`（意图驱动批量）、`useSmartViews`（侧边栏视图注册表）、`useEscapeKey`、`useFileLogger`（前端日志 → 后端 `log_message`）。
+**组合式函数（`src/composables/`）**：`useToast`（轻提示）、`useSkillActions`、`useSkillAgentStatus`、`skillActionRegistry`（动作注册表）、`useBatchActions`(意图驱动批量)、`useSmartViews`（侧边栏视图注册表）、`useEscapeKey`（Esc 栈式管理：后开先关）。
 
 **i18n / 类型**：`src/i18n.ts` + `src/locales/{zh,en,zh-TW}.json`（所有 UI 文案入 i18n）；`src/types/index.ts` 为共享 TS 接口。
 
@@ -65,32 +65,31 @@ $env:CARGO_HOME = "D:\environment\rust\.cargo"
 
 **技术栈**：Tauri 2、serde / serde_yaml（SKILL.md 解析）、sha2（目录哈希）、uuid（历史 ID）、thiserror 风格 `VibeError`、tracing + tracing-appender（日志写入 `%LOCALAPPDATA%/qs-vibe-mg/logs/app.log`，不进仓库）、dirs。
 
-**命令注册（`lib.rs`）**：约 50 个 `#[tauri::command]`，分 6 个模块（`invoke_handler!` 中注册）。`init_logger()` 用按天滚动的文件日志。
+**命令注册（`lib.rs`）**：36 个 `#[tauri::command]`，分 5 个模块（`invoke_handler!` 中注册；`install_skill`、镜像同步四命令、`add_custom_agent`、`undo`/`redo` 等历史遗留命令保留实现但不再注册）。`init_logger()` 用按天滚动的文件日志。
 
 **命令模块（`commands/`）**
 - `skills.rs`：
   - `list_skills` —— 递归扫描 `~/.vibe-skills/`（vibe-lib）、所有 agent 技能目录、项目根（`project:` 来源）、插件市场（claude-plugin / codex-plugin 缓存），按文件夹名去重合并为 `Skill`；检测冲突（多来源内容哈希不同）、断链（symlink 目标不存在）、重复（同名不同 SKILL.md 或 plugin+本地并存）；使用哈希缓存避免重复读取。
   - `preview_skill` / `preview_skill_at_path`（路径沙箱：仅允许读取 vibe/agent/项目根内文件）。
   - `check_skill_update` / `check_all_skill_updates` —— 对 git 来源做远程 commit 比对（带 30s fetch 超时）。
-  - `install_skill` / `install_skill_from_source` —— 支持 folder / git / command 三种来源；`reference=true` 以 symlink 引用源码，否则复制；写入 `SkillOrigin` 溯源。
-  - `update_skill` —— git 来源 `git pull --ff-only`（冲突时要求 force），命令来源执行 `update_command`。
+  - `install_skill_from_source` —— 支持 folder / git / command 三种来源（`install_skill` 已废弃不注册）；安装前对来源做 git URL scheme 白名单与 frontmatter `name` 纯名校验；`reference=true` 以 symlink 引用源码，否则复制；写入 `SkillOrigin` 溯源。
+  - `update_skill` —— git 来源 `git pull --ff-only`（冲突时要求 force），命令来源执行 `update_command`；更新前快照到 `.trash/pre-update/` 并记录 `Update` 历史（undo 可回滚更新前内容）。
   - `delete_library_skill` —— 先快照到 `.trash/` 再删除，并清理各 agent 上的链接。
   - `detect_issues`；`load_update_checks`（读取上次落盘的更新检测结果）。
 - `sync.rs`（符号链接管理，核心）：
   - 链接方向 **vibe→agent**：`create_link` / `remove_link` 在 `agent_dir/{skill}` 创建/移除指向 `~/.vibe-skills/{skill}` 的链接；`detach_keep_local_copy` 断开链接但保留本地副本；`remove_agent_skill_copy` 删除 agent 本地副本（进 trash）。
-  - 镜像方向 **agent→vibe**：`sync_agent_to_vibe` / `sync_category_to_vibe` / `remove_sync` / `remove_sync_skills` 在 `~/.vibe-skills/{agent_id}/` 下为 agent 技能建镜像 symlink（镜像同步类操作不进 undo 链）。
-  - 单技能整理：`sync_to_vibe`（把 agent 副本并入库并改指库的 symlink）、`relink`、`replace_with_library`；`batch_link` / `batch_unlink` / `batch_skill_action`（同一 skill 对多 agent 批量操作，每个 agent 记独立历史）。
-- `agents.rs`：`list_agents` / `add_custom_agent`(+`_with_options`) / `update_agent` / `remove_custom_agent`。
-- `history.rs`：`get_history` / `undo` / `redo` / `undo_by_id` / `redo_by_id` / `clear_history`。
+  - 镜像方向 **agent→vibe**（遗留，已注销）：`sync_agent_to_vibe` / `sync_category_to_vibe` / `remove_sync` / `remove_sync_skills` 曾在 `~/.vibe-skills/{agent_id}/` 下建镜像 symlink；前端零调用，实现保留但不再注册（镜像同步类操作不进 undo 链）。
+  - 单技能整理：`sync_to_vibe`（把 agent 副本并入库并改指库的 symlink，批量路径 force=false 诚实失败）、`relink`、`replace_with_library`；`batch_link` / `batch_unlink` / `batch_skill_action`（同一 skill 对多 agent 批量操作，每个 agent 记独立历史）。
+- `agents.rs`：`list_agents` / `add_custom_agent_with_options` / `update_agent` / `remove_custom_agent`。
+- `history.rs`：`get_history` / `undo_by_id` / `redo_by_id` / `clear_history`。
 - `config.rs`：`get_config` / `suggest_project_roots` / `update_config` / `set_vibe_skills_path`。
-- `logger.rs`：`log_message`（前端日志转发到 tracing）。
 
 **数据模型（`models/`）**：`skill.rs`（`Skill`、`SkillSource`、`ConflictType`、`SkillIssue`）、`agent.rs`（`Agent`）、`history.rs`（`HistoryAction`）、`origin.rs`（`SkillOrigin` 溯源记录）、`sync.rs`（`SyncResult`）。
 
 **解析（`parsers/`）**：`skill_md.rs` 解析 SKILL.md 的 YAML frontmatter（`name`、`description`，可选 `license`/`compatibility`/`metadata`）。
 
 **工具（`utils/`）**
-- `path.rs`：`~` 展开、`vibe_skills_dir()`。
+- `path.rs`：`~` 展开、`vibe_skills_dir()`；`validate_skill_id`（skill_id 纯名段校验，所有路径拼接命令与 undo 回放必须前置调用）、`validate_git_url`（scheme 白名单 + 拒绝 `ext::` 传输器）、`validate_relative_segment`、`PROJECT_SKILL_SUBDIRS` 常量。
 - `config.rs`：读写 `.vibe-config.json`；从配置构建 agents；`scan_linked_skills`、`project_skill_roots`、`suggest_project_roots`（带缓存与 `invalidate_agents_cache`）。
 - `fs.rs`：跨平台 symlink（`create_symlink_with_report`、`remove_symlink`、`is_link`、`read_link_target`、`copy_dir_all`/`copy_skill_dir_all`、`clear_skill_dir_contents`、`detach_link_keep_copy`、`is_path_within` 路径守卫）。
 - `hash.rs`：目录 SHA-256 哈希 + 哈希缓存（`.hash-cache`，性能优化，避免重复读文件）。

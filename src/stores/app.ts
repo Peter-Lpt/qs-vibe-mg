@@ -7,12 +7,26 @@ export type ThemeMode = "system" | "light" | "dark";
 export type Locale = "zh" | "en" | "zh-TW";
 
 export const useAppStore = defineStore("app", () => {
-  const theme = ref<ThemeMode>(
-    (localStorage.getItem("vibe-theme") as ThemeMode) || "system"
-  );
-  const locale = ref<Locale>(
-    (localStorage.getItem("vibe-locale") as Locale) || "zh"
-  );
+  // 3.2：theme/locale 白名单校验——脏值（手改/旧版残留）会让 applyTheme
+  // 加上未知 class 导致全部 CSS 变量失效、页面样式裸奔
+  const THEMES: readonly ThemeMode[] = ["system", "light", "dark"];
+  const LOCALES: readonly Locale[] = ["zh", "en", "zh-TW"];
+
+  function readStoredTheme(): ThemeMode {
+    const stored = localStorage.getItem("vibe-theme");
+    return stored && (THEMES as readonly string[]).includes(stored)
+      ? (stored as ThemeMode)
+      : "system";
+  }
+  function readStoredLocale(): Locale {
+    const stored = localStorage.getItem("vibe-locale");
+    return stored && (LOCALES as readonly string[]).includes(stored)
+      ? (stored as Locale)
+      : "zh";
+  }
+
+  const theme = ref<ThemeMode>(readStoredTheme());
+  const locale = ref<Locale>(readStoredLocale());
   const resolvedTheme = ref<"light" | "dark">("light");
   const config = ref<AppConfig | null>(null);
   const projectRootSuggestions = ref<ProjectRootSuggestion[]>([]);
@@ -42,6 +56,11 @@ export const useAppStore = defineStore("app", () => {
     : legacyTab === "history"
       ? "history"
       : "all";
+  // 5.2：迁移完成后删除旧键——否则「一次性迁移」名不副实，
+  // 用户清掉新键后 legacy 状态会意外复活
+  if (legacyTab !== null) {
+    localStorage.removeItem("vibe-active-tab");
+  }
 
   const storedLastSkillsView = localStorage.getItem("vibe-last-skills-view");
   const activeView = ref<ViewId>(initialView);
@@ -49,13 +68,22 @@ export const useAppStore = defineStore("app", () => {
     isValidSmartViewId(storedLastSkillsView) ? storedLastSkillsView : "all"
   );
 
+  /** localStorage 写入安全包装：WebView 存储被禁时 setItem 会抛异常打断调用链 */
+  function persist(key: string, value: string) {
+    try {
+      localStorage.setItem(key, value);
+    } catch {
+      // 存储不可用时静默降级（会话内状态仍然生效）
+    }
+  }
+
   function setActiveView(view: ViewId) {
     activeView.value = view;
     if (view !== "history" && view !== "settings") {
       lastSkillsView.value = view as SmartViewId;
-      localStorage.setItem("vibe-last-skills-view", view);
+      persist("vibe-last-skills-view", view);
     }
-    localStorage.setItem("vibe-active-view", view);
+    persist("vibe-active-view", view);
   }
 
   function applyTheme(mode: ThemeMode) {
@@ -77,13 +105,13 @@ export const useAppStore = defineStore("app", () => {
 
   function setTheme(mode: ThemeMode) {
     theme.value = mode;
-    localStorage.setItem("vibe-theme", mode);
+    persist("vibe-theme", mode);
     applyTheme(mode);
   }
 
   function setLocale(loc: Locale) {
     locale.value = loc;
-    localStorage.setItem("vibe-locale", loc);
+    persist("vibe-locale", loc);
   }
 
 

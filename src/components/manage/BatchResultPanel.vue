@@ -47,6 +47,10 @@ const result = computed(() => props.result);
             <span v-if="result.errors > 0" class="num rounded-full px-1.5 py-0.5 text-[11px]" style="background: var(--c-danger-light); color: var(--c-danger);">
               {{ result.errors }} {{ t("batch.result_error") }}
             </span>
+            <!-- M6：warnings 不再被吞 -->
+            <span v-if="result.warnings > 0" class="num rounded-full px-1.5 py-0.5 text-[11px]" style="background: var(--c-warning-light); color: var(--c-warning);">
+              {{ result.warnings }} {{ t("batch.result_warning_group") }}
+            </span>
           </div>
           <div class="rounded border text-[11px] overflow-hidden" style="border-color: var(--c-border);">
             <div class="max-h-64 overflow-y-auto">
@@ -56,10 +60,15 @@ const result = computed(() => props.result);
                 class="flex items-center gap-2 px-3 py-1.5"
                 :style="{
                   background: i % 2 ? 'var(--c-surface)' : 'transparent',
-                  color: detail.status === 'success' ? 'var(--c-text)' : 'var(--c-danger)',
+                  color:
+                    detail.status === 'error'
+                      ? 'var(--c-danger)'
+                      : detail.status === 'warning'
+                        ? 'var(--c-warning)'
+                        : 'var(--c-text)',
                 }"
               >
-                <span class="shrink-0 w-3">{{ detail.status === "success" ? "✓" : "✗" }}</span>
+                <span class="shrink-0 w-3">{{ detail.status === "success" ? "✓" : detail.status === "warning" ? "!" : "✗" }}</span>
                 <span class="truncate flex-1">{{ detail.skillName }}</span>
                 <span style="color: var(--c-text-tertiary);">→</span>
                 <span class="truncate" style="color: var(--c-text-secondary);">{{ detail.agentName }}</span>

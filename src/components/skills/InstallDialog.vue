@@ -14,7 +14,10 @@ const emit = defineEmits<{
   close: [];
 }>();
 
-useEscapeKey(() => emit("close"));
+useEscapeKey(() => {
+  // M4：安装/链接进行中不允许 Esc 静默关闭丢失反馈
+  if (!busy.value) emit("close");
+});
 
 const sourceMode = ref<"folder" | "git" | "command">("folder");
 const sourceValue = ref("");
@@ -82,9 +85,18 @@ async function pickFolder() {
 
 async function handleInstall() {
   if (busy.value) return; // 防重复触发
-  if (!sourceValue.value.trim()) {
+  const value = sourceValue.value.trim();
+  if (!value) {
     installError.value = t("skills.source_path_required");
     return;
+  }
+  // M12：git 模式做格式预检，避免明显非法的 URL 走完整安装流程才报错
+  if (sourceMode.value === "git") {
+    const ok = /^https:\/\//.test(value) || /^http:\/\//.test(value) || /^ssh:\/\//.test(value) || /^git@/.test(value);
+    if (!ok) {
+      installError.value = t("skills.install_git_invalid");
+      return;
+    }
   }
 
   installing.value = true;
@@ -93,7 +105,7 @@ async function handleInstall() {
   try {
     const skill = await skillsStore.installSkillFromSource(
       sourceMode.value,
-      sourceValue.value.trim(),
+      value,
       referenceInstall.value
     );
 
@@ -111,7 +123,8 @@ async function handleInstall() {
       await skillsStore.refreshSkills();
       await agentsStore.fetchAgents();
       if (failed.length > 0) {
-        installError.value = `${t("skills.install_link_failed", { count: failed.length })}：${failed.join("、")}`;
+        // M12：分隔符不再硬编码中文标点
+        installError.value = `${t("skills.install_link_failed", { count: failed.length })}: ${failed.join(", ")}`;
         return; // 部分失败时留在弹窗展示，可关闭或重试
       }
     }
@@ -137,7 +150,10 @@ const submitLabel = computed(() => {
   <Teleport to="body">
     <div
       class="modal-backdrop fixed inset-0 z-50 flex items-center justify-center p-4"
-      @click.self="emit('close')"
+      role="dialog"
+      aria-modal="true"
+      :aria-label="t('skills.install')"
+      @click.self="!busy && emit('close')"
     >
       <div
         class="modal-shell w-full max-w-[560px]"
@@ -245,7 +261,7 @@ const submitLabel = computed(() => {
             </p>
           </div>
 
-          <div v-if="installError" class="install-error">
+          <div v-if="installError" class="install-error" role="alert">
             {{ installError }}
           </div>
         </div>

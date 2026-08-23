@@ -285,7 +285,9 @@ pub fn is_symlink(path: &Path) -> bool {
 
 /// 检查路径是否是 junction（Windows 目录链接）
 /// 用 symlink_metadata 而非 metadata：后者会跟随链接，悬空 junction 的目标已删时
-/// metadata() 失败导致无法识别，残留的 reparse point 就清不掉了
+/// metadata() 失败导致无法识别，残留的 reparse point 就清不掉了。
+/// M10：在 reparse 位之上追加 read_link() 校验——OneDrive 占位目录、挂载卷等
+/// 同样带 reparse 属性但不是链接（read_link 返回 Err），不应被误判为 junction
 #[cfg(windows)]
 pub fn is_junction(path: &Path) -> bool {
     use std::os::windows::fs::MetadataExt;
@@ -294,8 +296,11 @@ pub fn is_junction(path: &Path) -> bool {
     path.symlink_metadata()
         .map(|m| {
             let attrs = m.file_attributes();
-            // junction 是 reparse point 但不是 symlink
-            (attrs & FILE_ATTRIBUTE_REPARSE_POINT) != 0 && !m.file_type().is_symlink()
+            (attrs & FILE_ATTRIBUTE_REPARSE_POINT) != 0
+                && !m.file_type().is_symlink()
+                // 真正的 junction/symlink 都能被 read_link 解析出目标；
+                // 云占位/挂载点等伪 reparse point 会在此失败
+                && fs::read_link(path).is_ok()
         })
         .unwrap_or(false)
 }
