@@ -652,12 +652,15 @@ onMounted(() => {
   box-shadow: 0 2px 8px rgba(139, 92, 246, 0.1);
 }
 
-/* 描述固定两行截断（line-clamp-2 工具类在 WebView 下截断不干净，显式声明保证恰好两行） */
+/* 描述固定两行截断：-webkit-line-clamp 负责省略号；
+   max-height(2×行高) 兜底硬裁，即使 clamp 失效也绝不超过两行 */
 .plugin-desc {
   display: -webkit-box;
   -webkit-box-orient: vertical;
   -webkit-line-clamp: 2;
   line-clamp: 2;
+  line-height: 1.5;
+  max-height: 3em;
   overflow: hidden;
 }
 </style>
