@@ -103,8 +103,8 @@ body {
 
 .app-shell-root {
   height: 100dvh;
-  border: 1px solid var(--c-border);
-  border-radius: 14px;
+  border: 1px solid rgba(15, 23, 42, 0.18);
+  border-radius: 8px;
   overflow: hidden;
   background: var(--c-bg);
   isolation: isolate;
