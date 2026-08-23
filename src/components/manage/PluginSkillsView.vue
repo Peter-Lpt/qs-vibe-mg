@@ -3,74 +3,166 @@ import { computed, onMounted, ref } from "vue";
 import { useI18n } from "vue-i18n";
 import { useSkillsStore } from "../../stores/skills";
 import { useToast } from "../../composables/useToast";
+import type { Skill, SkillSource } from "../../types";
 import SkeletonCard from "../common/SkeletonCard.vue";
 
 const { t } = useI18n();
 const skillsStore = useSkillsStore();
 const toast = useToast();
 
-const pluginSkills = ref<typeof skillsStore.skills>([]);
+const pluginSkills = ref<Skill[]>([]);
 const loading = ref(false);
 const searchQuery = ref("");
 const checkingUpdates = ref(false);
 const updateResults = ref<Record<string, { available: boolean; error?: string }>>({});
 const updatingMarketplace = ref<string | null>(null);
 
-// 获取插件类型标签（Claude / Codex / 其他）
-function getPluginTypeLabel(skill: typeof pluginSkills.value[0]): string {
-  const source = skill.sources.find(
-    (s) => s.from.startsWith("claude-plugin:") || s.from.startsWith("codex-plugin:")
-  );
-  if (!source) return "Plugin";
-  if (source.from.startsWith("claude-plugin:")) return "Claude";
-  if (source.from.startsWith("codex-plugin:")) return "Codex";
-  return "Plugin";
+// 是否显示已认领的技能：默认隐藏。
+// 已认领技能同时存在于中心库（主列表）与插件缓存，默认双处展示会造成「重复」观感；
+// 插件视图聚焦未认领的可导入项，需要核对时再打开开关。
+const SHOW_ADOPTED_STORAGE_KEY = "vibe-plugin-show-adopted";
+const showAdopted = ref(loadShowAdopted());
+
+function loadShowAdopted(): boolean {
+  try {
+    return localStorage.getItem(SHOW_ADOPTED_STORAGE_KEY) === "true";
+  } catch {
+    return false;
+  }
 }
 
-// 检查 skill 是否已认领
-function isAdopted(skill: typeof pluginSkills.value[0]): boolean {
+function saveShowAdopted() {
+  try {
+    localStorage.setItem(SHOW_ADOPTED_STORAGE_KEY, String(showAdopted.value));
+  } catch {
+    // 存储不可用时静默忽略
+  }
+}
+
+function toggleShowAdopted() {
+  showAdopted.value = !showAdopted.value;
+  saveShowAdopted();
+}
+
+function isAdopted(skill: Skill): boolean {
   return skill.adopted === true;
 }
 
-// 按 plugin_source 分组，显示格式：[Type] plugin_name
+// ── 插件身份解析 ─────────────────────────────────────────────
+// 优先使用后端扫描时写入的插件身份字段（厂商/市场/插件名/版本），
+// 兼容旧数据：回退到 from 前缀（claude-plugin:{marketplace}）推导。
+interface PluginMeta {
+  vendor: "claude" | "codex" | "other";
+  marketplace: string;
+  pluginName: string;
+  version?: string;
+}
+
+function pluginSourceOf(skill: Skill): SkillSource | undefined {
+  return skill.sources.find(
+    (s) =>
+      s.plugin_vendor === "claude" ||
+      s.plugin_vendor === "codex" ||
+      s.from.startsWith("claude-plugin:") ||
+      s.from.startsWith("codex-plugin:")
+  );
+}
+
+function getPluginMeta(skill: Skill): PluginMeta {
+  const source = pluginSourceOf(skill);
+  if (!source) return { vendor: "other", marketplace: skill.plugin_source || "unknown", pluginName: skill.plugin_source || "unknown" };
+  const fromMarketplace =
+    source.from.startsWith("claude-plugin:")
+      ? source.from.slice("claude-plugin:".length)
+      : source.from.startsWith("codex-plugin:")
+        ? source.from.slice("codex-plugin:".length)
+        : "";
+  const marketplace = source.plugin_marketplace || fromMarketplace || skill.plugin_source || "unknown";
+  const vendor: PluginMeta["vendor"] =
+    source.plugin_vendor === "claude" || source.from.startsWith("claude-plugin:")
+      ? "claude"
+      : source.plugin_vendor === "codex" || source.from.startsWith("codex-plugin:")
+        ? "codex"
+        : "other";
+  return {
+    vendor,
+    marketplace,
+    // 插件名缺失时退回市场名（旧数据行为）
+    pluginName: source.plugin_name || marketplace,
+    version: source.plugin_version,
+  };
+}
+
+function getVendorLabel(meta: PluginMeta): string {
+  if (meta.vendor === "claude") return "Claude";
+  if (meta.vendor === "codex") return "Codex";
+  return "Plugin";
+}
+
+function getMarketplaceName(skill: Skill): string | null {
+  return getPluginMeta(skill).marketplace || null;
+}
+
+// ── 分组：按「插件」而非市场分组 ─────────────────────────────
 interface PluginGroup {
   key: string;
+  /** 展示名：[Claude] ruflo-core */
   label: string;
-  skills: typeof pluginSkills.value;
+  /** 市场名（与插件名不同时在组头展示 @marketplace） */
+  marketplace: string;
+  vendorLabel: string;
+  skills: Skill[];
 }
+
+const filteredSkills = computed(() => {
+  let list = pluginSkills.value;
+  if (!showAdopted.value) {
+    list = list.filter((s) => !isAdopted(s));
+  }
+  const query = searchQuery.value.trim().toLowerCase();
+  if (!query) return list;
+  return list.filter((s) => {
+    const meta = getPluginMeta(s);
+    return (
+      s.name.toLowerCase().includes(query) ||
+      s.id.toLowerCase().includes(query) ||
+      s.description.toLowerCase().includes(query) ||
+      meta.pluginName.toLowerCase().includes(query) ||
+      meta.marketplace.toLowerCase().includes(query)
+    );
+  });
+});
+
+const adoptedHiddenCount = computed(
+  () => pluginSkills.value.filter((s) => isAdopted(s)).length
+);
+
+const expandedGroups = ref<Set<string>>(new Set());
 
 const pluginGroups = computed<PluginGroup[]>(() => {
   const groups = new Map<string, PluginGroup>();
   for (const skill of filteredSkills.value) {
-    const pluginName = skill.plugin_source || "unknown";
-    const pluginType = getPluginTypeLabel(skill);
-    const key = `${pluginType}:${pluginName}`;
-    const label = `[${pluginType}] ${pluginName}`;
+    const meta = getPluginMeta(skill);
+    const vendorLabel = getVendorLabel(meta);
+    // 同一插件可能出现在多个市场（罕见）；key 含市场避免错误合并
+    const key = `${meta.vendor}:${meta.marketplace}/${meta.pluginName}`;
     if (!groups.has(key)) {
-      groups.set(key, { key, label, skills: [] });
+      groups.set(key, {
+        key,
+        label: `[${vendorLabel}] ${meta.pluginName}`,
+        marketplace: meta.marketplace,
+        vendorLabel,
+        skills: [],
+      });
     }
     groups.get(key)!.skills.push(skill);
   }
   return Array.from(groups.values());
 });
 
-const filteredSkills = computed(() => {
-  if (!searchQuery.value.trim()) return pluginSkills.value;
-  const query = searchQuery.value.trim().toLowerCase();
-  return pluginSkills.value.filter(
-    (s) =>
-      s.name.toLowerCase().includes(query) ||
-      s.id.toLowerCase().includes(query) ||
-      s.description.toLowerCase().includes(query)
-  );
-});
-
-const expandedGroups = ref<Set<string>>(new Set());
-
 // 折叠状态持久化：localStorage 存 JSON 数组（已折叠的分组 key）
 const COLLAPSED_STORAGE_KEY = "vibe-plugin-groups-collapsed";
 
-// 读取持久化的已折叠分组；无持久化数据或数据损坏时返回 null（视为首次使用）
 function loadCollapsedKeys(): string[] | null {
   try {
     const raw = localStorage.getItem(COLLAPSED_STORAGE_KEY);
@@ -83,7 +175,6 @@ function loadCollapsedKeys(): string[] | null {
   }
 }
 
-// 将当前已折叠的分组 key 写入 localStorage
 function saveCollapsedKeys() {
   try {
     const collapsed = pluginGroups.value
@@ -95,14 +186,14 @@ function saveCollapsedKeys() {
   }
 }
 
-// 应用折叠状态：有持久化状态时按持久化状态展开；否则默认只展开含已认领或有可用更新技能的分组
+// 应用折叠状态：有持久化状态时按持久化状态展开；否则默认只展开含可用更新的分组
 function applyExpansionState() {
   const groupKeys = pluginGroups.value.map((g) => g.key);
   const collapsed = loadCollapsedKeys();
   if (collapsed === null) {
     expandedGroups.value = new Set(
       pluginGroups.value
-        .filter((g) => g.skills.some((s) => isAdopted(s) || updateResults.value[s.id]?.available))
+        .filter((g) => g.skills.some((s) => updateResults.value[s.id]?.available))
         .map((g) => g.key)
     );
     return;
@@ -128,7 +219,6 @@ async function fetchPluginSkills() {
   try {
     pluginSkills.value = await skillsStore.fetchPluginSkills();
     // 自动检查已认领 plugin 的更新（使用 TTL 缓存），随后应用折叠状态
-    // （先更新后展开：默认策略依赖「是否有可用更新」判定）
     await autoCheckUpdates();
     applyExpansionState();
   } catch (e: unknown) {
@@ -154,11 +244,15 @@ async function handleAdopt(skillId: string) {
   try {
     await skillsStore.adoptPluginSkill(skillId);
     toast.show(t("plugins.adopt_success"), "success");
-    // 从列表中移除已认领的 skill
-    pluginSkills.value = pluginSkills.value.filter((s) => s.id !== skillId);
-    // 清理空分组
-    const nonEmptyGroups = new Set(pluginGroups.value.map((g) => g.key));
-    expandedGroups.value = new Set([...expandedGroups.value].filter((k) => nonEmptyGroups.has(k)));
+    // 默认隐藏已认领：直接从本地列表移除；若当前处于「显示已认领」模式则保留并刷新状态
+    if (!showAdopted.value) {
+      pluginSkills.value = pluginSkills.value.filter((s) => s.id !== skillId);
+      const nonEmptyGroups = new Set(pluginGroups.value.map((g) => g.key));
+      expandedGroups.value = new Set([...expandedGroups.value].filter((k) => nonEmptyGroups.has(k)));
+    } else {
+      const updated = await skillsStore.fetchPluginSkills();
+      pluginSkills.value = updated;
+    }
   } catch (e: unknown) {
     toast.show(String(e), "error");
   }
@@ -190,17 +284,6 @@ async function checkAllPluginUpdates() {
   } finally {
     checkingUpdates.value = false;
   }
-}
-
-// 获取 marketplace 名称
-function getMarketplaceName(skill: typeof pluginSkills.value[0]): string | null {
-  const source = skill.sources.find(
-    (s) => s.from.startsWith("claude-plugin:") || s.from.startsWith("codex-plugin:")
-  );
-  if (!source) return null;
-  if (source.from.startsWith("claude-plugin:")) return source.from.replace("claude-plugin:", "");
-  if (source.from.startsWith("codex-plugin:")) return source.from.replace("codex-plugin:", "");
-  return null;
 }
 
 // 更新同一 marketplace 的所有 plugin skills
@@ -244,10 +327,20 @@ onMounted(() => {
         >
           {{ filteredSkills.length }}
         </span>
-        <span class="text-[11px]" style="color: var(--c-text-secondary);">
+        <span class="hidden text-[11px] xl:inline" style="color: var(--c-text-secondary);">
           {{ t("plugins.view_hint") }}
         </span>
         <div class="ml-auto flex items-center gap-1">
+          <button
+            v-if="adoptedHiddenCount > 0"
+            class="action-toolbar-icon"
+            :class="{ 'opacity-60': !showAdopted }"
+            :title="showAdopted ? t('plugins.hide_adopted') : t('plugins.show_adopted')"
+            @click="toggleShowAdopted"
+          >
+            <Eye v-if="!showAdopted" :size="15" />
+            <EyeOff v-else :size="15" />
+          </button>
           <button
             class="action-toolbar-icon disabled:opacity-50 disabled:cursor-not-allowed"
             :title="t('plugins.check_all_updates')"
@@ -311,7 +404,7 @@ onMounted(() => {
     <template v-else>
       <div v-for="group in pluginGroups" :key="group.key" class="plugin-group">
         <div
-          class="flex cursor-pointer items-center gap-2 rounded-md px-2 py-1.5 select-none hover:bg-[var(--c-surface-hover)]"
+          class="group flex cursor-pointer items-center gap-2 rounded-md px-2 py-1.5 select-none hover:bg-[var(--c-surface-hover)]"
           @click="toggleGroup(group.key)"
         >
           <ChevronRight
@@ -326,6 +419,14 @@ onMounted(() => {
           <span class="text-[11px] font-semibold tracking-wide" style="color: var(--c-plugin, #8b5cf6);">
             {{ group.label }}
           </span>
+          <!-- 市场名与插件名不同时补充展示，避免同名插件跨市场混淆 -->
+          <span
+            v-if="group.marketplace && !group.label.endsWith(group.marketplace)"
+            class="text-[10px]"
+            style="color: var(--c-text-secondary);"
+          >
+            @{{ group.marketplace }}
+          </span>
           <span
             class="rounded-full px-1.5 text-[9px]"
             style="background: var(--c-plugin-light, rgba(139, 92, 246, 0.15)); color: var(--c-plugin, #8b5cf6);"
@@ -338,9 +439,18 @@ onMounted(() => {
             class="plugin-skill-card"
           >
             <div class="flex items-center gap-3 px-3.5 py-3">
-              <Puzzle :size="14" style="color: var(--c-plugin, #8b5cf6);" />
-              <span class="text-sm font-semibold truncate flex-1" style="color: var(--c-text-strong);">
+              <Puzzle :size="14" class="shrink-0" style="color: var(--c-plugin, #8b5cf6);" />
+              <span class="text-sm font-medium truncate flex-1" style="color: var(--c-text-strong);">
                 {{ skill.name || skill.id }}
+              </span>
+              <!-- 版本徽章：来自插件缓存的版本目录 -->
+              <span
+                v-if="getPluginMeta(skill).version"
+                class="text-[10px] px-1.5 py-0.5 rounded shrink-0 font-mono"
+                style="background: var(--c-surface-hover, rgba(127,127,127,0.12)); color: var(--c-text-secondary);"
+                :title="t('plugins.version_badge')"
+              >
+                v{{ getPluginMeta(skill).version }}
               </span>
               <!-- Plugin 启用/禁用状态 -->
               <span
@@ -375,9 +485,19 @@ onMounted(() => {
                 <CloudDownload :size="10" />
                 {{ t("plugins.update_available") }}
               </span>
+              <!-- 更新异常提示（如插件已被卸载） -->
+              <span
+                v-if="isAdopted(skill) && updateResults[skill.id]?.error"
+                class="text-[10px] px-1.5 py-0.5 rounded font-medium shrink-0 flex items-center gap-1 cursor-help"
+                style="background: var(--c-danger-light, rgba(239, 68, 68, 0.15)); color: var(--c-danger, #ef4444);"
+                :title="updateResults[skill.id]?.error"
+              >
+                <TriangleAlert :size="10" />
+                {{ t("manage.status_update_error") }}
+              </span>
               <button
                 v-if="!isAdopted(skill)"
-                class="h-6 px-2 flex items-center justify-center rounded cursor-pointer transition-colors text-[10px] font-medium"
+                class="h-6 px-2 flex items-center justify-center rounded cursor-pointer transition-colors text-[10px] font-medium shrink-0 hover:brightness-110"
                 style="background: var(--c-plugin-light, rgba(139, 92, 246, 0.15)); color: var(--c-plugin, #8b5cf6);"
                 :title="t('plugins.adopt_to_library')"
                 @click.stop="handleAdopt(skill.id)"
@@ -388,7 +508,7 @@ onMounted(() => {
               <!-- 更新按钮（已认领且有更新可用时显示） -->
               <button
                 v-if="isAdopted(skill) && updateResults[skill.id]?.available && getMarketplaceName(skill)"
-                class="h-6 px-2 flex items-center justify-center rounded cursor-pointer transition-colors text-[10px] font-medium"
+                class="h-6 px-2 flex items-center justify-center rounded cursor-pointer transition-colors text-[10px] font-medium shrink-0 hover:brightness-110"
                 style="background: var(--c-warning-light, rgba(234, 179, 8, 0.15)); color: var(--c-warning, #eab308);"
                 :title="t('plugins.update_marketplace')"
                 :disabled="updatingMarketplace === getMarketplaceName(skill)"
@@ -411,12 +531,13 @@ onMounted(() => {
 <style scoped>
 .plugin-skill-card {
   border-radius: 8px;
-  border: 1px solid var(--c-plugin, #8b5cf6);
+  border: 1px solid var(--c-border, rgba(139, 92, 246, 0.25));
   background: var(--c-plugin-light, rgba(139, 92, 246, 0.05));
-  transition: all 0.15s ease;
+  transition: box-shadow 0.15s ease, border-color 0.15s ease;
 }
 
 .plugin-skill-card:hover {
+  border-color: var(--c-plugin, #8b5cf6);
   box-shadow: 0 2px 8px rgba(139, 92, 246, 0.1);
 }
 </style>

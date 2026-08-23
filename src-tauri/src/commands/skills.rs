@@ -59,6 +59,7 @@ fn list_skills_sync() -> Result<Vec<Skill>, VibeError> {
         &mut std::collections::HashSet::new(),
         &mut hash_cache,
         Some(&agent_ids),
+        None,
     )?;
 
     for agent in &agents {
@@ -74,6 +75,7 @@ fn list_skills_sync() -> Result<Vec<Skill>, VibeError> {
             0,
             &mut std::collections::HashSet::new(),
             &mut hash_cache,
+            None,
             None,
         )?;
 
@@ -91,6 +93,7 @@ fn list_skills_sync() -> Result<Vec<Skill>, VibeError> {
                 0,
                 &mut std::collections::HashSet::new(),
                 &mut hash_cache,
+                None,
                 None,
             )?;
         }
@@ -233,17 +236,19 @@ pub fn list_plugin_skills_sync() -> Result<Vec<Skill>, VibeError> {
             let missing_name = entry.name.is_empty();
 
             // 获取 plugin 启用状态（M9：从预读的映射查找，不重复读文件）
+            // 配置键格式为 "{plugin}@{marketplace}"（如 "ruflo-core@ruflo"），
+            // 必须用真实插件名精确匹配；旧逻辑误用市场名导致启用状态显示错误
             let plugin_enabled = entry.sources.iter()
                 .find(|s| s.source_kind == "marketplace" || s.from.starts_with("claude-plugin:") || s.from.starts_with("codex-plugin:"))
                 .and_then(|s| {
-                    if s.from.starts_with("claude-plugin:") {
-                        let plugin_name = s.from.strip_prefix("claude-plugin:").unwrap_or("");
-                        lookup_plugin_enabled(&claude_enabled, plugin_name)
-                    } else if s.from.starts_with("codex-plugin:") {
-                        let plugin_name = s.from.strip_prefix("codex-plugin:").unwrap_or("");
-                        lookup_plugin_enabled(&codex_enabled, plugin_name)
-                    } else {
-                        None
+                    let enabled_map = if s.from.starts_with("codex-plugin:") { &codex_enabled } else { &claude_enabled };
+                    let marketplace = s.plugin_marketplace.as_deref().or_else(|| {
+                        s.from.split_once(':').map(|(_, m)| m)
+                    })?;
+                    match s.plugin_name.as_deref() {
+                        Some(plugin_name) => lookup_plugin_enabled_exact(enabled_map, plugin_name, marketplace)
+                            .or_else(|| lookup_plugin_enabled(enabled_map, plugin_name)),
+                        None => None,
                     }
                 });
 
@@ -311,22 +316,27 @@ fn adopt_plugin_skill_sync(skill_id: String) -> Result<Skill, VibeError> {
         }
     })?;
 
-    // 查找 plugin 来源路径
-    let plugin_source = plugin_skill.sources.iter().find(|s| {
-        s.source_kind == "marketplace"
-            || s.from.starts_with("claude-plugin:")
-            || s.from.starts_with("codex-plugin:")
-    }).ok_or_else(|| {
-        VibeError::Path(format!("No plugin source found for skill {}", skill_id))
-    })?;
-
-    let source_path = Path::new(&plugin_source.path);
-    if !source_path.exists() {
-        return Err(VibeError::Path(format!(
-            "Plugin source path does not exist: {}",
-            source_path.display()
-        )));
-    }
+    // 查找 plugin 来源路径：多版本缓存下可能有多个来源副本，
+    // 优先选择能解析到「当前活跃版本」的那个，避免认领到临时/过期版本
+    let candidates: Vec<&crate::models::skill::SkillSource> = plugin_skill
+        .sources
+        .iter()
+        .filter(|s| {
+            s.source_kind == "marketplace"
+                || s.from.starts_with("claude-plugin:")
+                || s.from.starts_with("codex-plugin:")
+        })
+        .collect();
+    let (plugin_source, resolved_source_path) = candidates
+        .iter()
+        .find_map(|s| {
+            resolve_current_plugin_skill_path(Path::new(&s.path))
+                .ok()
+                .map(|resolved| (*s, resolved))
+        })
+        .ok_or_else(|| {
+            VibeError::Path(format!("No valid plugin source found for skill {}", skill_id))
+        })?;
 
     // 如果已存在，先快照到 .trash/ 再删除（H3：快照失败则中止，避免数据丢失）
     if skill_path.exists() {
@@ -346,15 +356,22 @@ fn adopt_plugin_skill_sync(skill_id: String) -> Result<Skill, VibeError> {
         fs::remove_dir_all(&skill_path)?;
     }
 
-    // 复制到中心库
-    copy_skill_dir_all(source_path, &skill_path)?;
+    // 复制到中心库（使用解析后的当前活跃版本路径）
+    copy_skill_dir_all(&resolved_source_path, &skill_path)?;
 
     // 写入 origin 记录，标记来源为 marketplace
-    let mut origin = crate::utils::origin::build_install_origin(
-        Path::new(&plugin_source.path),
-    );
+    let mut origin = crate::utils::origin::build_install_origin(&resolved_source_path);
     origin.method = SOURCE_METHOD_MARKETPLACE.to_string();
     origin.installed_by = Some("qs-vibe-mg-adopt".to_string());
+    // 记录插件身份与实际使用的版本目录，供更新检测重新解析活跃版本
+    origin.source_path = Some(resolved_source_path.to_string_lossy().to_string());
+    origin.provider = Some(plugin_source.plugin_vendor.clone().unwrap_or_else(|| "plugin".to_string()));
+    origin.version = resolved_source_path
+        .ancestors()
+        .nth(2)
+        .and_then(|p| p.file_name())
+        .map(|n| n.to_string_lossy().to_string())
+        .or_else(|| plugin_source.plugin_version.clone());
     // 清除 command 和 update_command，因为 marketplace 来源不支持命令更新
     origin.command = None;
     origin.update_command = None;
@@ -756,8 +773,66 @@ fn check_npm_package_update(
     }
 }
 
+/// 从 origin 记录的来源路径解析出当前活跃的插件 skill 路径。
+///
+/// 插件更新后版本目录会变化（Claude 旧版本会被打上 .orphaned_at 后清理，
+/// Codex 可能出现新的版本目录），origin.source_path 会随之过期。
+/// 因此每次检查/更新都重新解析，而不是信任过期的路径：
+/// 1. 从旧路径定位 skills 目录与技能文件夹名；
+/// 2. 定位插件根目录（skills 的父目录）；
+/// 3. Claude 优先用官方 installed_plugins.json 的 installPath，否则取最高非孤儿版本；
+///    Codex 跳过临时/孤儿目录后取最高版本。
+fn resolve_current_plugin_skill_path(origin_source_path: &Path) -> Result<std::path::PathBuf, String> {
+    let skill_folder = origin_source_path
+        .file_name()
+        .map(|n| n.to_string_lossy().to_string())
+        .ok_or_else(|| "无效的插件来源路径".to_string())?;
+
+    let mut skills_dir: Option<&Path> = None;
+    for ancestor in origin_source_path.ancestors() {
+        if ancestor.file_name().map(|n| n == "skills").unwrap_or(false) {
+            skills_dir = Some(ancestor);
+            break;
+        }
+    }
+    let skills_dir = skills_dir.ok_or_else(|| "来源路径不在插件 skills 目录内".to_string())?;
+    let plugin_root = skills_dir
+        .parent()
+        .ok_or_else(|| "无法定位插件根目录".to_string())?;
+
+    let root_str = plugin_root.to_string_lossy().replace('\\', "/");
+    let is_claude = root_str.contains(".claude/plugins/cache");
+
+    let fallback_pick = || -> Option<std::path::PathBuf> {
+        pick_active_version_dirs(plugin_root).into_iter().next().map(|(_, p)| p)
+    };
+
+    let version_dir: std::path::PathBuf = if is_claude {
+        match load_claude_active_versions() {
+            Some(active_map) => match active_map.get(&vibe_fs::normalize_path(plugin_root)) {
+                Some(active_dir) => active_dir.clone(),
+                None => fallback_pick()
+                    .ok_or_else(|| format!("插件已从市场卸载：{}", plugin_root.display()))?,
+            },
+            None => fallback_pick()
+                .ok_or_else(|| format!("插件已从市场卸载：{}", plugin_root.display()))?,
+        }
+    } else {
+        fallback_pick().ok_or_else(|| format!("插件已从市场卸载：{}", plugin_root.display()))?
+    };
+
+    let resolved = version_dir.join("skills").join(&skill_folder);
+    if !resolved.exists() {
+        return Err(format!(
+            "插件当前版本中不存在该技能：{}",
+            resolved.display()
+        ));
+    }
+    Ok(resolved)
+}
+
 /// 检查 Plugin skill 是否有更新
-/// 比较 plugin cache 目录的内容哈希与中心库中的内容哈希
+/// 将插件缓存「当前活跃版本」的内容哈希与中心库中的内容哈希比较。
 fn check_plugin_update(
     skill_id: &str,
     origin: &crate::models::origin::SkillOrigin,
@@ -778,21 +853,25 @@ fn check_plugin_update(
         });
     };
 
-    let plugin_dir = Path::new(source_path);
-    if !plugin_dir.exists() {
-        return Ok(SkillUpdateCheck {
-            skill_id: skill_id.to_string(),
-            method,
-            available: false,
-            current_commit: None,
-            remote_commit: None,
-            checked_at,
-            error: Some("Plugin 来源目录不存在".to_string()),
-        });
-    }
+    // 解析当前活跃版本（多版本缓存下旧路径可能已被清理或不再是活跃版本）
+    let plugin_dir = match resolve_current_plugin_skill_path(Path::new(source_path)) {
+        Ok(path) => path,
+        Err(message) => {
+            warn!(skill = %skill_id, error = %message, "Plugin update check failed");
+            return Ok(SkillUpdateCheck {
+                skill_id: skill_id.to_string(),
+                method,
+                available: false,
+                current_commit: None,
+                remote_commit: None,
+                checked_at,
+                error: Some(message),
+            });
+        }
+    };
 
     // 计算 plugin cache 目录的内容哈希
-    let plugin_hash = crate::utils::hash::dir_hash(plugin_dir);
+    let plugin_hash = crate::utils::hash::dir_hash(&plugin_dir);
 
     // 获取中心库中的内容哈希
     let vibe_dir = vibe_skills_dir()?;
@@ -817,26 +896,23 @@ fn check_plugin_update(
 }
 
 /// 更新 Plugin skill
-/// 重新扫描 plugin cache，将最新文件复制到中心库
-/// 如果同一 marketplace 有多个 plugin，一起更新
+/// 解析插件缓存中的当前活跃版本，将最新文件复制到中心库；
+/// 同时把 origin 的 source_path/version 刷新为实际使用的版本目录。
 fn update_plugin_skill(
     skill_path: &Path,
     skill_id: &str,
     origin: &mut crate::models::origin::SkillOrigin,
 ) -> Result<(), VibeError> {
-    let Some(source_path) = origin.source_path.clone() else {
+    let Some(recorded_path) = origin.source_path.clone() else {
         return Err(VibeError::Path(format!(
             "Skill {} 缺少 Plugin 来源路径，无法更新",
             skill_id
         )));
     };
-    let plugin_source_path = Path::new(&source_path);
-    if !plugin_source_path.exists() {
-        return Err(VibeError::Path(format!(
-            "Plugin 来源路径不存在：{}",
-            plugin_source_path.display()
-        )));
-    }
+
+    // 重新解析活跃版本：多版本缓存下记录的路径可能已被清理或被新版本取代
+    let resolved_source = resolve_current_plugin_skill_path(Path::new(&recorded_path))
+        .map_err(VibeError::Path)?;
 
     // 清空中心库内容并复制最新文件
     if vibe_fs::is_link(skill_path) {
@@ -845,9 +921,16 @@ fn update_plugin_skill(
         vibe_fs::clear_skill_dir_contents(skill_path)?;
     }
 
-    copy_skill_dir_all(plugin_source_path, skill_path)?;
+    copy_skill_dir_all(&resolved_source, skill_path)?;
 
-    // 更新 origin 的 last_checked_at
+    // 刷新溯源：指向实际使用的版本目录
+    origin.source_path = Some(resolved_source.to_string_lossy().to_string());
+    origin.version = resolved_source
+        .ancestors()
+        .nth(2)
+        .and_then(|p| p.file_name())
+        .map(|n| n.to_string_lossy().to_string())
+        .or_else(|| origin.version.clone());
     origin.last_checked_at = Some(datetime::chrono_now());
     write_skill_origin(skill_path, origin)?;
 
@@ -869,13 +952,13 @@ fn update_plugin_skills_from_marketplace_sync(marketplace: String) -> Result<Vec
     let mut updated_ids = Vec::new();
 
     // 找到所有来自该 marketplace 的 plugin skills
+    // 用路径段精确匹配（/cache/{marketplace}/），避免子串误伤（如 "ruflo" 匹配到别的目录）
     let marketplace_skills: Vec<&Skill> = all_skills.iter().filter(|s| {
         s.sources.iter().any(|source| {
             source.origin.as_ref().map_or(false, |o| {
                 normalize_source_method(&o.method) == SOURCE_METHOD_MARKETPLACE
                     && o.source_path.as_ref().map_or(false, |p| {
-                        // 检查 source_path 是否包含 marketplace 名称
-                        p.contains(&marketplace)
+                        p.replace('\\', "/").contains(&format!("/cache/{}/", marketplace))
                     })
             })
         })
@@ -1508,6 +1591,10 @@ fn install_skill_from_materialized_source(
             trust_level,
             update_status,
             origin: Some(origin),
+            plugin_vendor: None,
+            plugin_marketplace: None,
+            plugin_name: None,
+            plugin_version: None,
         }],
         license,
         compatibility,
@@ -2029,6 +2116,7 @@ fn scan_project_sources(
                 &mut std::collections::HashSet::new(),
                 hash_cache,
                 None,
+                None,
             )?;
         }
     }
@@ -2104,33 +2192,165 @@ fn lookup_plugin_enabled(enabled_map: &HashMap<String, bool>, plugin_name: &str)
     None
 }
 
+/// 按完整配置键 "{plugin}@{marketplace}" 精确匹配插件启用状态。
+/// 优先于 lookup_plugin_enabled 使用：市场名与插件名不同时（如 ruflo-core@ruflo）
+/// 只有精确匹配才可靠。
+fn lookup_plugin_enabled_exact(
+    enabled_map: &HashMap<String, bool>,
+    plugin_name: &str,
+    marketplace: &str,
+) -> Option<bool> {
+    enabled_map.get(&format!("{}@{}", plugin_name, marketplace)).copied()
+}
+
 /// 扫描 Claude Plugin 和 Codex Plugin 市场安装的 skill
 /// Claude 目录结构: ~/.claude/plugins/cache/{marketplace}/{plugin-name}/{version}/skills/{skill-name}/SKILL.md
-/// Codex 目录结构: ~/.codex/plugins/cache/{plugin-name}/{category}/{version}/skills/{skill-name}/SKILL.md
+///   - 官方状态文件 ~/.claude/plugins/installed_plugins.json 记录每个插件的活跃版本（installPath）；
+///     旧版本目录会被打上 .orphaned_at 标记，随后被官方清理。
+/// Codex 目录结构: ~/.codex/plugins/cache/{marketplace}/{plugin-name}/{version}/skills/{skill-name}/SKILL.md
+///   - 版本目录名可能是 "latest"；临时安装目录形如 plugin-install-XXXXXX，需要跳过。
 fn scan_plugin_marketplace_skills(
     map: &mut HashMap<String, SkillEntry>,
     hash_cache: &mut crate::utils::hash::HashCache,
 ) -> Result<(), VibeError> {
     let home_dir = dirs::home_dir().ok_or_else(|| VibeError::Path("Home directory not found".to_string()))?;
 
-    // 扫描 Claude Plugin
+    // 扫描 Claude Plugin（优先使用官方 installed_plugins.json 确定活跃版本）
     let claude_plugins_dir = home_dir.join(".claude").join("plugins").join("cache");
-    scan_plugin_directory(&claude_plugins_dir, "claude-plugin", map, hash_cache)?;
+    let claude_active = load_claude_active_versions();
+    scan_plugin_directory(&claude_plugins_dir, "claude-plugin", "claude", claude_active.as_ref(), map, hash_cache)?;
 
     // 扫描 Codex Plugin
     let codex_plugins_dir = home_dir.join(".codex").join("plugins").join("cache");
-    scan_plugin_directory(&codex_plugins_dir, "codex-plugin", map, hash_cache)?;
+    scan_plugin_directory(&codex_plugins_dir, "codex-plugin", "codex", None, map, hash_cache)?;
 
     Ok(())
 }
 
+/// 插件扫描上下文：让 scan_directory 能为 SkillSource 填充插件身份信息
+#[derive(Debug, Clone)]
+struct PluginScanContext {
+    /// 来源 id，保持既有格式 "claude-plugin:{marketplace}" / "codex-plugin:{marketplace}"
+    from_id: String,
+    /// 插件厂商：claude / codex
+    vendor: &'static str,
+    marketplace: String,
+    plugin_name: String,
+    version: Option<String>,
+}
+
+#[derive(serde::Deserialize)]
+struct ClaudeInstalledPluginsFile {
+    #[serde(default)]
+    plugins: HashMap<String, Vec<ClaudePluginInstallEntry>>,
+}
+
+#[derive(serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct ClaudePluginInstallEntry {
+    #[serde(default)]
+    install_path: String,
+}
+
+/// 读取 Claude Code 官方 installed_plugins.json，
+/// 返回 Map<插件根目录(cache/{marketplace}/{plugin}), 活跃版本目录>。
+/// 文件缺失或解析失败时返回 None（调用方退回到「选最高版本」的启发式）。
+fn load_claude_active_versions() -> Option<HashMap<std::path::PathBuf, std::path::PathBuf>> {
+    let home_dir = dirs::home_dir()?;
+    let path = home_dir.join(".claude").join("plugins").join("installed_plugins.json");
+    let content = fs::read_to_string(path).ok()?;
+    let parsed: ClaudeInstalledPluginsFile = serde_json::from_str(&content).ok()?;
+    let mut result = HashMap::new();
+    for entries in parsed.plugins.values() {
+        for entry in entries {
+            if entry.install_path.is_empty() {
+                continue;
+            }
+            let version_dir = std::path::PathBuf::from(&entry.install_path);
+            // installPath 指向 .../cache/{marketplace}/{plugin}/{version}
+            if let Some(plugin_root) = version_dir.parent() {
+                result.insert(vibe_fs::normalize_path(plugin_root), version_dir);
+            }
+        }
+    }
+    Some(result)
+}
+
+/// 是否为临时安装目录（Codex 安装过程中的 plugin-install-XXXX 随机目录）
+fn is_temp_plugin_dir_name(name: &str) -> bool {
+    name.starts_with("plugin-install-") || name.starts_with(".tmp")
+}
+
+/// 版本目录是否已被官方标记为孤儿（不再使用，等待清理）
+fn is_orphaned_version_dir(dir: &Path) -> bool {
+    dir.join(".orphaned_at").exists()
+}
+
+/// 版本字符串比较：按数字段比较（"0.10.0" > "0.9.0"），非数字段按字典序；
+/// 用于多版本缓存且无官方记录时挑选最新版本。
+/// 版本目录名不保证是 semver（可能是 local/latest/unknown/commit-SHA/hash），
+/// 因此对文本版本宽容处理：纯数字版本视为更新，两个文本版本按字典序。
+fn compare_version_strings(a: &str, b: &str) -> std::cmp::Ordering {
+    let parse_segments = |s: &str| -> Vec<(u64, String)> {
+        s.split(|c: char| c == '.' || c == '-' || c == '_')
+            .map(|seg| match seg.parse::<u64>() {
+                Ok(n) => (n, String::new()),
+                Err(_) => (u64::MAX, seg.to_lowercase()),
+            })
+            .collect()
+    };
+    let (sa, sb) = (parse_segments(a), parse_segments(b));
+    let numeric = |segs: &[(u64, String)]| segs.iter().all(|(n, _)| *n != u64::MAX);
+    match (numeric(&sa), numeric(&sb)) {
+        // 两边都是纯数字版本：按数值段比较
+        (true, true) => {
+            let ord = sa.cmp(&sb);
+            if ord == std::cmp::Ordering::Equal { a.cmp(b) } else { ord }
+        }
+        // 数字版本优先于文本版本标记
+        (true, false) => std::cmp::Ordering::Greater,
+        (false, true) => std::cmp::Ordering::Less,
+        // 两边都是文本标记（local/latest/SHA…）：字典序兜底
+        (false, false) => a.cmp(b),
+    }
+}
+
+/// 为一个插件根目录挑选应扫描的版本目录：
+/// 跳过临时目录与孤儿目录；多个候选时取版本最高者。
+fn pick_active_version_dirs(plugin_root: &Path) -> Vec<(String, std::path::PathBuf)> {
+    let Ok(entries) = fs::read_dir(plugin_root) else {
+        return Vec::new();
+    };
+    let mut candidates: Vec<(String, std::path::PathBuf)> = entries
+        .filter_map(|entry| entry.ok())
+        .map(|entry| entry.path())
+        .filter(|path| path.is_dir())
+        .filter(|path| !is_orphaned_version_dir(path))
+        .filter_map(|path| {
+            let name = path.file_name()?.to_string_lossy().to_string();
+            if is_temp_plugin_dir_name(&name) || name.starts_with('.') {
+                return None;
+            }
+            Some((name, path))
+        })
+        .collect();
+    if candidates.is_empty() {
+        return Vec::new();
+    }
+    candidates.sort_by(|a, b| compare_version_strings(&a.0, &b.0));
+    // 只保留最高版本；同目录名不会重复
+    vec![candidates.pop().expect("candidates 非空")]
+}
+
 /// 扫描插件目录中的 skill
-/// 支持两种目录结构：
-/// 1. {marketplace}/{plugin-name}/{version}/skills/ (Claude Plugin)
-/// 2. {plugin-name}/{category}/{version}/skills/ (Codex Plugin)
+/// 目录结构：{marketplace}/{plugin-name}/[{version}/]skills/
+/// 多版本缓存只扫描活跃版本（Claude 以 installed_plugins.json 为准；
+/// 无记录时取非孤儿的最高版本），避免同一技能在多个版本下重复出现。
 fn scan_plugin_directory(
     plugins_dir: &Path,
     plugin_type: &str,
+    vendor: &'static str,
+    active_versions: Option<&HashMap<std::path::PathBuf, std::path::PathBuf>>,
     map: &mut HashMap<String, SkillEntry>,
     hash_cache: &mut crate::utils::hash::HashCache,
 ) -> Result<(), VibeError> {
@@ -2138,7 +2358,7 @@ fn scan_plugin_directory(
         return Ok(());
     }
 
-    // 遍历第一层目录（marketplace 或 plugin-name）
+    // 遍历第一层目录（marketplace）
     for first_level_entry in fs::read_dir(plugins_dir)? {
         let first_level_entry = first_level_entry?;
         let first_level_path = first_level_entry.path();
@@ -2149,55 +2369,95 @@ fn scan_plugin_directory(
             .file_name()
             .map(|n| n.to_string_lossy().to_string())
             .unwrap_or_default();
+        if first_level_name.starts_with('.') || is_temp_plugin_dir_name(&first_level_name) {
+            continue;
+        }
 
-        // 遍历第二层目录（plugin-name 或 category）
+        // 遍历第二层目录（plugin-name）
         for second_level_entry in fs::read_dir(&first_level_path)? {
             let second_level_entry = second_level_entry?;
             let second_level_path = second_level_entry.path();
             if !second_level_path.is_dir() {
                 continue;
             }
+            // 跳过临时安装目录（如 Codex 的 plugin-install-XXXX，内含未完成的安装副本）
+            let second_level_name = second_level_path
+                .file_name()
+                .map(|n| n.to_string_lossy().to_string())
+                .unwrap_or_default();
+            if second_level_name.starts_with('.') || is_temp_plugin_dir_name(&second_level_name) {
+                continue;
+            }
 
-            // 检查是否有 skills 目录（直接在第二层）
+            let plugin_name_for = |p: &Path| {
+                p.file_name()
+                    .map(|n| n.to_string_lossy().to_string())
+                    .unwrap_or_default()
+            };
+
+            // 检查是否有 skills 目录（直接在第二层，未分版本的旧布局）
             let skills_dir = second_level_path.join("skills");
             if skills_dir.exists() && skills_dir.is_dir() {
-                let source_id = format!("{}:{}", plugin_type, first_level_name);
+                let ctx = PluginScanContext {
+                    from_id: format!("{}:{}", plugin_type, first_level_name),
+                    vendor,
+                    marketplace: first_level_name.clone(),
+                    plugin_name: plugin_name_for(&second_level_path),
+                    version: None,
+                };
                 scan_directory(
                     &skills_dir,
-                    &source_id,
+                    &ctx.from_id,
                     map,
                     false,
                     0,
                     &mut std::collections::HashSet::new(),
                     hash_cache,
                     None,
+                    Some(&ctx),
                 )?;
                 continue;
             }
 
-            // 遍历第三层目录（version）
-            for third_level_entry in fs::read_dir(&second_level_path)? {
-                let third_level_entry = third_level_entry?;
-                let third_level_path = third_level_entry.path();
-                if !third_level_path.is_dir() {
-                    continue;
-                }
+            // 收集版本目录并确定要扫描的版本集合：
+            // 1) 有官方活跃版本记录且目录仍存在 → 只扫它
+            // 2) 否则（无记录/记录已失效）跳过孤儿/临时目录后取最高版本
+            let official_active = active_versions
+                .and_then(|m| m.get(&vibe_fs::normalize_path(&second_level_path)))
+                .filter(|dir| dir.is_dir())
+                .cloned();
+            let versions_to_scan: Vec<std::path::PathBuf> = match official_active {
+                Some(active_dir) => vec![active_dir],
+                None => pick_active_version_dirs(&second_level_path)
+                    .into_iter()
+                    .map(|(_, path)| path)
+                    .collect(),
+            };
 
-                let skills_dir = third_level_path.join("skills");
+            for version_dir in versions_to_scan {
+                let skills_dir = version_dir.join("skills");
                 if !skills_dir.exists() || !skills_dir.is_dir() {
                     continue;
                 }
-
-                let source_id = format!("{}:{}", plugin_type, first_level_name);
+                let ctx = PluginScanContext {
+                    from_id: format!("{}:{}", plugin_type, first_level_name),
+                    vendor,
+                    marketplace: first_level_name.clone(),
+                    plugin_name: plugin_name_for(&second_level_path),
+                    version: version_dir
+                        .file_name()
+                        .map(|n| n.to_string_lossy().to_string()),
+                };
                 scan_directory(
                     &skills_dir,
-                    &source_id,
+                    &ctx.from_id,
                     map,
                     false,
                     0,
                     &mut std::collections::HashSet::new(),
                     hash_cache,
                     None,
+                    Some(&ctx),
                 )?;
             }
         }
@@ -2208,6 +2468,8 @@ fn scan_plugin_directory(
 
 /// 递归扫描目录，找到所有包含 SKILL.md 的子目录
 /// symlink_only=true 时跳过真实文件（仅扫描 symlink/junction）
+/// plugin_ctx 非 None 时表示处于插件市场缓存内，SkillSource 会携带插件身份信息
+#[allow(clippy::too_many_arguments)]
 fn scan_directory(
     dir: &Path,
     source_id: &str,
@@ -2217,6 +2479,7 @@ fn scan_directory(
     visited: &mut std::collections::HashSet<std::path::PathBuf>,
     hash_cache: &mut crate::utils::hash::HashCache,
     ignored_root_dirs: Option<&std::collections::HashSet<String>>,
+    plugin_ctx: Option<&PluginScanContext>,
 ) -> Result<(), VibeError> {
     if !dir.exists() {
         return Ok(());
@@ -2291,6 +2554,10 @@ fn scan_directory(
                 trust_level,
                 update_status,
                 origin,
+                plugin_vendor: plugin_ctx.map(|c| c.vendor.to_string()),
+                plugin_marketplace: plugin_ctx.map(|c| c.marketplace.clone()),
+                plugin_name: plugin_ctx.map(|c| c.plugin_name.clone()),
+                plugin_version: plugin_ctx.and_then(|c| c.version.clone()),
             };
 
             map.entry(id.clone())
@@ -2345,6 +2612,10 @@ fn scan_directory(
                 trust_level,
                 update_status,
                 origin,
+                plugin_vendor: plugin_ctx.map(|c| c.vendor.to_string()),
+                plugin_marketplace: plugin_ctx.map(|c| c.marketplace.clone()),
+                plugin_name: plugin_ctx.map(|c| c.plugin_name.clone()),
+                plugin_version: plugin_ctx.and_then(|c| c.version.clone()),
             };
 
             map.entry(id.clone())
@@ -2374,6 +2645,7 @@ fn scan_directory(
                 visited,
                 hash_cache,
                 ignored_root_dirs,
+                plugin_ctx,
             )?;
         }
     }
@@ -2539,5 +2811,88 @@ mod tests {
         // plain "skills" still works
         let cmd = ensure_non_interactive_flag("npx skills add owner/repo");
         assert_eq!(cmd, "npx skills add -y owner/repo");
+    }
+
+    #[test]
+    fn version_compare_handles_numeric_and_text_segments() {
+        use std::cmp::Ordering;
+        // 数字段按数值比较（修复 "0.10.0" < "0.9.0" 的字典序陷阱）
+        assert_eq!(compare_version_strings("0.10.0", "0.9.0"), Ordering::Greater);
+        assert_eq!(compare_version_strings("5.1.0", "5.1.0"), Ordering::Equal);
+        assert_eq!(compare_version_strings("26.602.40724", "26.602.40723"), Ordering::Greater);
+        // 非数字段（local/latest/unknown/SHA）回退字典序，不 panic
+        assert_eq!(compare_version_strings("local", "latest"), Ordering::Greater);
+        assert_eq!(compare_version_strings("abc123", "abc123"), Ordering::Equal);
+        // 数字版本优先于文本版本
+        assert_eq!(compare_version_strings("1.2.0", "unknown"), Ordering::Greater);
+    }
+
+    #[test]
+    fn temp_plugin_dirs_are_detected() {
+        assert!(is_temp_plugin_dir_name("plugin-install-kjmQs0"));
+        assert!(is_temp_plugin_dir_name(".tmp-cache"));
+        assert!(!is_temp_plugin_dir_name("browser"));
+        assert!(!is_temp_plugin_dir_name("0.6.0"));
+        assert!(!is_temp_plugin_dir_name("latest"));
+    }
+
+    #[test]
+    fn orphaned_version_dirs_are_detected() {
+        let root = std::env::temp_dir().join(format!("qs-vibe-mg-orphan-{}", Uuid::new_v4()));
+        let active = root.join("0.6.0");
+        let orphaned = root.join("0.1.0");
+        fs::create_dir_all(&active).unwrap();
+        fs::create_dir_all(&orphaned).unwrap();
+        fs::write(orphaned.join(".orphaned_at"), "1785506842911").unwrap();
+
+        assert!(!is_orphaned_version_dir(&active));
+        assert!(is_orphaned_version_dir(&orphaned));
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn pick_active_version_dirs_skips_temp_orphan_and_picks_highest() {
+        let root = std::env::temp_dir().join(format!("qs-vibe-mg-versions-{}", Uuid::new_v4()));
+        for name in ["0.1.0", "0.6.0", "0.10.0", "plugin-install-x", ".hidden"] {
+            fs::create_dir_all(root.join(name)).unwrap();
+        }
+        fs::write(root.join("0.1.0").join(".orphaned_at"), "123").unwrap();
+        fs::write(root.join("readme.md"), "x").unwrap(); // 文件不是目录，应被忽略
+
+        let picked = pick_active_version_dirs(&root);
+        assert_eq!(picked.len(), 1);
+        assert_eq!(picked[0].0, "0.10.0"); // 数值比较：0.10 > 0.6 > 0.1
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn pick_active_version_dirs_empty_when_missing() {
+        let missing = std::env::temp_dir().join(format!("qs-vibe-mg-missing-{}", Uuid::new_v4()));
+        assert!(pick_active_version_dirs(&missing).is_empty());
+    }
+
+    #[test]
+    fn claude_installed_plugins_parse_camel_case_paths() {
+        let json = r#"{
+            "version": 2,
+            "plugins": {
+                "claude-hud@claude-hud": [{
+                    "scope": "user",
+                    "installPath": "C:\\Users\\u\\.claude\\plugins\\cache\\claude-hud\\claude-hud\\0.6.0",
+                    "version": "0.6.0"
+                }]
+            }
+        }"#;
+        let parsed: ClaudeInstalledPluginsFile = serde_json::from_str(json).unwrap();
+        let entries = parsed.plugins.get("claude-hud@claude-hud").unwrap();
+        assert_eq!(entries.len(), 1);
+        assert!(entries[0].install_path.ends_with("0.6.0"));
+    }
+
+    #[test]
+    fn resolve_plugin_skill_path_rejects_non_plugin_paths() {
+        // 不含 skills 目录段的路径应报错而不是 panic
+        let err = resolve_current_plugin_skill_path(Path::new("C:/not/a/plugin/skill"));
+        assert!(err.is_err());
     }
 }

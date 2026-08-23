@@ -95,6 +95,18 @@ pub struct SkillSource {
     /// 更新状态：auto_update / best_effort / unknown
     #[serde(default = "default_update_status")]
     pub update_status: String,
+    /// 插件厂商（claude / codex）——仅 marketplace 来源有值
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub plugin_vendor: Option<String>,
+    /// 插件所在市场名（如 ruflo / openai-bundled）
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub plugin_marketplace: Option<String>,
+    /// 插件名（如 ruflo-core / browser），区别于市场名
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub plugin_name: Option<String>,
+    /// 插件缓存版本目录名（如 0.2.1 / latest）
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub plugin_version: Option<String>,
 }
 
 fn default_source_kind() -> String {

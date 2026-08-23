@@ -89,7 +89,10 @@
     "update_available": "有更新",
     "update": "更新",
     "update_marketplace": "更新此外掛市場的所有外掛",
-    "marketplace_updated": "已更新 {marketplace} 的 {count} 個外掛"
+    "marketplace_updated": "已更新 {marketplace} 的 {count} 個外掛",
+    "show_adopted": "顯示已認領的技能",
+    "hide_adopted": "隱藏已認領的技能（主列表中已展示）",
+    "version_badge": "外掛快取版本"
   },
   "manage": {
     "title": "軟連結管理",

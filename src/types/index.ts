@@ -11,6 +11,14 @@ export interface SkillSource {
   origin?: SkillOrigin;
   trust_level?: "explicit" | "inferred" | "unknown" | string;
   update_status?: "auto_update" | "best_effort" | "unknown" | string;
+  /** 插件厂商（claude / codex）——仅 marketplace 来源有值 */
+  plugin_vendor?: string;
+  /** 插件所在市场名（如 ruflo / openai-bundled） */
+  plugin_marketplace?: string;
+  /** 插件名（如 ruflo-core / browser），区别于市场名 */
+  plugin_name?: string;
+  /** 插件缓存版本目录名（如 0.2.1 / latest） */
+  plugin_version?: string;
 }
 
 export interface SkillOrigin {
