@@ -92,7 +92,9 @@
     "marketplace_updated": "Updated {count} plugin(s) from {marketplace}",
     "show_adopted": "Show adopted skills",
     "hide_adopted": "Hide adopted skills (already shown in the main list)",
-    "version_badge": "Plugin cache version"
+    "version_badge": "Plugin cache version",
+    "vendor_other": "Other sources",
+    "plugin_count": "{count} plugin(s)"
   },
   "manage": {
     "title": "Symlink Management",

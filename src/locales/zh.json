@@ -92,7 +92,9 @@
     "marketplace_updated": "已更新 {marketplace} 的 {count} 个插件",
     "show_adopted": "显示已认领的技能",
     "hide_adopted": "隐藏已认领的技能（主列表中已展示）",
-    "version_badge": "插件缓存版本"
+    "version_badge": "插件缓存版本",
+    "vendor_other": "其他来源",
+    "plugin_count": "{count} 个插件"
   },
   "manage": {
     "title": "软连接管理",
