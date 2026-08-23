@@ -617,7 +617,7 @@ onMounted(() => {
                     {{ t("plugins.update") }}
                   </button>
                 </div>
-                <div v-if="skill.description" class="px-3.5 pb-3 text-[11px] line-clamp-2" style="color: var(--c-text-secondary);">
+                <div v-if="skill.description" class="plugin-desc px-3.5 pb-3 text-[11px]" style="color: var(--c-text-secondary);">
                   {{ skill.description }}
                 </div>
               </div>
@@ -650,5 +650,14 @@ onMounted(() => {
 .plugin-skill-card:hover {
   border-color: var(--c-plugin, #8b5cf6);
   box-shadow: 0 2px 8px rgba(139, 92, 246, 0.1);
+}
+
+/* 描述固定两行截断（line-clamp-2 工具类在 WebView 下截断不干净，显式声明保证恰好两行） */
+.plugin-desc {
+  display: -webkit-box;
+  -webkit-box-orient: vertical;
+  -webkit-line-clamp: 2;
+  line-clamp: 2;
+  overflow: hidden;
 }
 </style>
