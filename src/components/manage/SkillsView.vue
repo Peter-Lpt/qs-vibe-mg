@@ -499,7 +499,7 @@ defineExpose({
         </div>
 
         <div class="manage-filter-toolbar min-w-0 flex-1">
-          <div class="relative min-w-0 flex-1">
+          <div class="relative min-w-0 flex-1" style="min-width: 180px;">
             <Search
               :size="14"
               class="pointer-events-none absolute left-3 top-1/2 -translate-y-1/2"
@@ -571,6 +571,19 @@ defineExpose({
           >
             <X :size="13" />
             {{ t("manage.clear_filters") }}
+          </button>
+
+          <!-- 「有更新」快速筛选：检测到可用更新时出现，点击切换筛选 -->
+          <button
+            v-if="availableUpdateCount > 0"
+            type="button"
+            class="manage-update-filter"
+            :class="{ 'manage-update-filter-active': filterModel.issues.value.has('update_available') }"
+            :title="t('manage.filter_update_available', { count: availableUpdateCount })"
+            @click="filterModel.toggleIssue('update_available')"
+          >
+            <RefreshCw :size="12" />
+            {{ t("manage.filter_update_available", { count: availableUpdateCount }) }}
           </button>
         </div>
       </div>

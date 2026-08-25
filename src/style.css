@@ -47,6 +47,8 @@
   --shadow-overlay: 0 24px 64px rgba(15, 23, 42, 0.22);
   --dur-fast: 150ms;
   --dur-base: 200ms;
+  /* 内阴影高光（1px 顶部玻璃光）——随主题切换，避免暗色下残留亮色线条 */
+  --inset-glow: rgba(255, 255, 255, 0.6);
 }
 
 .dark {
@@ -81,6 +83,7 @@
   --c-surface-muted: #101624;
   --shadow-pop: 0 12px 32px rgba(0, 0, 0, 0.5);
   --shadow-overlay: 0 24px 64px rgba(0, 0, 0, 0.6);
+  --inset-glow: rgba(255, 255, 255, 0.07);
 }
 
 html,
@@ -103,11 +106,49 @@ body {
 
 .app-shell-root {
   height: 100dvh;
-  border: 1px solid rgba(15, 23, 42, 0.18);
-  border-radius: 8px;
+  border-radius: 12px;
   overflow: hidden;
   background: var(--c-bg);
   isolation: isolate;
+}
+
+/* 全局滚动条：跟随主题变量（暗色下不再出现系统亮色轨道，透明窗口下无白色残留） */
+* {
+  scrollbar-width: thin;
+  scrollbar-color: var(--c-text-tertiary) transparent;
+}
+
+*::-webkit-scrollbar {
+  width: 8px;
+  height: 8px;
+}
+
+*::-webkit-scrollbar-track {
+  background: transparent;
+}
+
+*::-webkit-scrollbar-track-piece {
+  background: transparent;
+}
+
+/* 胶囊式 thumb：透明 border 制造内缩间隙，避免整条色块；
+   颜色直接取主题文字色（先声明实色兜底，再叠加半透明覆盖） */
+*::-webkit-scrollbar-thumb {
+  background: var(--c-text-tertiary);
+  background: color-mix(in srgb, var(--c-text-tertiary) 45%, transparent);
+  border: 2px solid transparent;
+  border-radius: 999px;
+}
+
+*::-webkit-scrollbar-thumb:hover {
+  background: var(--c-text-secondary);
+  background: color-mix(in srgb, var(--c-text-secondary) 65%, transparent);
+  border: 2px solid transparent;
+  border-radius: 999px;
+}
+
+*::-webkit-scrollbar-corner {
+  background: transparent;
 }
 
 .app-shell-header {
@@ -118,7 +159,7 @@ body {
   user-select: none;
   background: color-mix(in srgb, var(--c-surface) 94%, var(--c-bg));
   border-bottom: 1px solid var(--c-border);
-  box-shadow: 0 1px 0 rgba(255, 255, 255, 0.6) inset;
+  box-shadow: 0 1px 0 var(--inset-glow) inset;
 }
 
 .brand-mark {
@@ -309,14 +350,43 @@ body {
   border-radius: 10px;
   border: 1px solid var(--c-border);
   background: var(--c-surface-raised);
-  box-shadow: 0 1px 0 rgba(255, 255, 255, 0.55) inset;
+  box-shadow: 0 1px 0 var(--inset-glow) inset;
 }
 
 .filter-chip {
   border: 1px solid var(--c-border);
   background: var(--c-surface);
   color: var(--c-text-secondary);
-  box-shadow: 0 1px 0 rgba(255, 255, 255, 0.5) inset;
+  box-shadow: 0 1px 0 var(--inset-glow) inset;
+}
+
+/* 「有更新」快速筛选 chip（工具栏行 2，随更新检测结果出现） */
+.manage-update-filter {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 5px;
+  min-height: 24px;
+  padding: 0 10px;
+  border: 1px solid color-mix(in srgb, var(--c-warning) 30%, var(--c-border));
+  border-radius: 999px;
+  background: var(--c-warning-light);
+  color: var(--c-warning);
+  font-size: 10px;
+  font-weight: 500;
+  white-space: nowrap;
+  cursor: pointer;
+  transition: border-color 0.15s ease, background 0.15s ease;
+}
+
+.manage-update-filter:hover {
+  border-color: var(--c-warning);
+}
+
+.manage-update-filter-active {
+  border-color: var(--c-warning);
+  background: color-mix(in srgb, var(--c-warning-light) 70%, var(--c-surface));
+  color: var(--c-warning);
 }
 
 .toolbar-control {
@@ -1027,8 +1097,8 @@ input:focus, textarea:focus, select:focus {
 }
 
 .manage-filter-toolbar {
-  display: grid;
-  grid-template-columns: minmax(220px, 1fr) 118px auto auto;
+  display: flex;
+  flex-wrap: wrap;
   align-items: center;
   gap: 8px;
 }
@@ -1063,6 +1133,7 @@ input:focus, textarea:focus, select:focus {
   color: var(--c-text-tertiary);
   background: var(--c-surface);
   font-size: 11px;
+  white-space: nowrap;
   cursor: not-allowed;
   opacity: 0.72;
 }

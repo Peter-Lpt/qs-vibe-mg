@@ -2,7 +2,7 @@ import { computed, ref, type ComputedRef, type Ref, watch } from "vue";
 import type { Agent, Skill, SkillSource, SkillUpdateCheck } from "../../types";
 
 export type StatusPreset = "all" | "needs_attention" | "linked_any" | "unlinked_all" | "linked_elsewhere";
-export type IssueFilter = "conflict" | "dangling" | "duplicate" | "update_error";
+export type IssueFilter = "conflict" | "dangling" | "duplicate" | "update_error" | "update_available";
 export type LibraryScope = "missing_library" | "library_only" | "project";
 export type AgentMatch = "any" | "exclude";
 export type SortMode = "status" | "updated" | "name" | "linked_agents";
@@ -130,7 +130,8 @@ export function matchesIssues(skill: Skill, issues: ReadonlySet<IssueFilter>, up
     (issues.has("conflict") && skill.has_conflict) ||
     (issues.has("dangling") && skill.has_dangling) ||
     (issues.has("duplicate") && skill.is_duplicate) ||
-    (issues.has("update_error") && updateChecks?.[skill.id]?.error != null)
+    (issues.has("update_error") && updateChecks?.[skill.id]?.error != null) ||
+    (issues.has("update_available") && updateChecks?.[skill.id]?.available === true)
   );
 }
 
@@ -259,6 +260,7 @@ export function computeFacetCounts(
       dangling: count({ ...withoutIssues, issues: new Set(["dangling"]) }),
       duplicate: count({ ...withoutIssues, issues: new Set(["duplicate"]) }),
       update_error: count({ ...withoutIssues, issues: new Set(["update_error"]) }),
+      update_available: count({ ...withoutIssues, issues: new Set(["update_available"]) }),
     },
     library: {
       missing_library: count({ ...withoutLibrary, libraryScope: new Set(["missing_library"]) }),
