@@ -838,13 +838,50 @@ fn check_npm_package_update(
     }
 }
 
+/// 是否为插件的“版本目录”（cache/{marketplace}/{plugin}/{version}/…）。
+/// 版本目录与旧布局插件根目录（{plugin}/skills/…）结构相似，仅靠“含 skills”无法区分：
+/// - Claude 版本目录带 .claude-plugin/plugin.json 元数据标记（插件根目录没有，实机验证）；
+/// - Codex 无标记，退化为版本名启发式（数字段版本 / local/latest/unknown / 长 hex commit）。
+fn is_plugin_version_dir(dir: &Path) -> bool {
+    if !dir.join("skills").exists() {
+        return false;
+    }
+    if dir.join(".claude-plugin").join("plugin.json").is_file() {
+        return true;
+    }
+    dir.file_name()
+        .and_then(|n| n.to_str())
+        .map_or(false, is_version_like_name)
+}
+
+/// 版本目录名启发式：纯数字段（"1.0.0" / "26.812.11052"）、
+/// 文本版本标记（local/latest/unknown）或长 hex（commit SHA 前缀，如 f2cbfbefebbf）。
+fn is_version_like_name(name: &str) -> bool {
+    let lower = name.to_lowercase();
+    if ["local", "latest", "unknown"].contains(&lower.as_str()) {
+        return true;
+    }
+    // 以 . - _ 分隔的全数字段
+    if !name.is_empty()
+        && name
+            .split(|c: char| c == '.' || c == '-' || c == '_')
+            .all(|seg| !seg.is_empty() && seg.chars().all(|c| c.is_ascii_digit()))
+    {
+        return true;
+    }
+    // 长 hex：Codex 可用的 commit SHA 前缀版本目录
+    name.len() >= 8 && name.chars().all(|c| c.is_ascii_hexdigit())
+}
+
 /// 从 origin 记录的来源路径解析出当前活跃的插件 skill 路径。
 ///
 /// 插件更新后版本目录会变化（Claude 旧版本会被打上 .orphaned_at 后清理，
 /// Codex 可能出现新的版本目录），origin.source_path 会随之过期。
 /// 因此每次检查/更新都重新解析，而不是信任过期的路径：
 /// 1. 从旧路径定位 skills 目录与技能文件夹名；
-/// 2. 定位插件根目录（skills 的父目录）；
+/// 2. 定位插件根目录——source.path 可能已含版本段
+///    （cache/{m}/{p}/{version}/skills/{skill}，扫描器只扫活跃版本），
+///    此时 skills 的父目录是版本目录，需上移到真正的插件根目录 {p}；
 /// 3. Claude 优先用官方 installed_plugins.json 的 installPath，否则取最高非孤儿版本；
 ///    Codex 跳过临时/孤儿目录后取最高版本。
 fn resolve_current_plugin_skill_path(origin_source_path: &Path) -> Result<std::path::PathBuf, String> {
@@ -861,9 +898,21 @@ fn resolve_current_plugin_skill_path(origin_source_path: &Path) -> Result<std::p
         }
     }
     let skills_dir = skills_dir.ok_or_else(|| "来源路径不在插件 skills 目录内".to_string())?;
-    let plugin_root = skills_dir
+    let immediate_root = skills_dir
         .parent()
         .ok_or_else(|| "无法定位插件根目录".to_string())?;
+    // F26：已版本化路径（cache/{m}/{p}/{v}/skills/{skill}）中 skills 的父目录是
+    // 版本目录而非插件根目录。若不识别，后续会把该版本目录当插件根目录解析：
+    // pick_active_version_dirs 误把其下的 skills 当版本候选，installed_plugins.json
+    // 键对不上，回退选中 skills 目录，拼出 {v}/skills/skills/{skill} 而解析失败
+    //（真实报错：No valid plugin source found for skill custom-wps365-doc）。
+    let plugin_root: &Path = if is_plugin_version_dir(immediate_root) {
+        immediate_root
+            .parent()
+            .ok_or_else(|| "无法定位插件根目录".to_string())?
+    } else {
+        immediate_root
+    };
 
     let root_str = plugin_root.to_string_lossy().replace('\\', "/");
     // F22：优先按环境变量重定向后的家目录前缀判定 vendor（子串匹配只是最后兜底）
@@ -2001,7 +2050,12 @@ fn update_from_git_source(
             source_path.display()
         )));
     }
-    if vibe_fs::normalize_path(source_path) == vibe_fs::normalize_path(skill_path) {
+    // 相等保护只针对「复制式」更新：源路径不能是中心库自身，否则 copy/rename 会自伤。
+    // 引用安装时中心库条目是 symlink（可能直接指向源），正常流程走下方 is_link 分支：
+    // 只 pull + 刷新 origin，不做复制——因此 symlink 场景不适用相等保护。
+    if !vibe_fs::is_link(skill_path)
+        && vibe_fs::normalize_path(source_path) == vibe_fs::normalize_path(skill_path)
+    {
         return Err(VibeError::Path(format!(
             "Git 源路径与中心库路径相同：{}",
             source_path.display()
@@ -2601,7 +2655,8 @@ fn compare_version_strings(a: &str, b: &str) -> std::cmp::Ordering {
 }
 
 /// 为一个插件根目录挑选应扫描的版本目录：
-/// 跳过临时目录与孤儿目录；多个候选时取版本最高者。
+/// 跳过临时目录、孤儿目录与 skills 容器；多个候选时取版本最高者。
+/// （skills 是技能容器而非版本目录，若混入候选会把旧布局误判为多版本）
 fn pick_active_version_dirs(plugin_root: &Path) -> Vec<(String, std::path::PathBuf)> {
     let Ok(entries) = fs::read_dir(plugin_root) else {
         return Vec::new();
@@ -2613,7 +2668,7 @@ fn pick_active_version_dirs(plugin_root: &Path) -> Vec<(String, std::path::PathB
         .filter(|path| !is_orphaned_version_dir(path))
         .filter_map(|path| {
             let name = path.file_name()?.to_string_lossy().to_string();
-            if is_temp_plugin_dir_name(&name) || name.starts_with('.') {
+            if is_temp_plugin_dir_name(&name) || name.starts_with('.') || name == "skills" {
                 return None;
             }
             Some((name, path))
@@ -3088,6 +3143,71 @@ mod tests {
         fs::remove_dir_all(root).unwrap();
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn update_git_source_with_symlinked_library_path() {
+        // 回归：引用安装的库条目是 symlink 且直接指向 git 源目录时，
+        // 此前 normalize 把 symlink 解析到源目录，与源路径相等，
+        // 被「Git 源路径与中心库路径相同」保护误拦（真实报错：更新 java-thread-audit 失败）。
+        // 正确行为：走 is_link 分支只做 pull + 刷新 origin，不复制。
+        let root = std::env::temp_dir().join(format!("qs-vibe-mg-symlink-update-{}", Uuid::new_v4()));
+        let remote = root.join("remote");
+        let source = root.join("source");
+        let library_link = root.join("library-skill");
+        fs::create_dir_all(&remote).unwrap();
+        fs::write(
+            remote.join("SKILL.md"),
+            "---\nname: mock-skill\ndescription: initial\n---\n",
+        )
+        .unwrap();
+
+        git(&remote, &["init", "-b", "main"]);
+        git(&remote, &["config", "user.email", "mock@example.com"]);
+        git(&remote, &["config", "user.name", "mock"]);
+        git(&remote, &["add", "."]);
+        git(&remote, &["commit", "-m", "initial"]);
+        // 克隆出带 origin 跟踪分支的 git 源（与真实引用安装一致，pull 才可执行）
+        let output = Command::new("git")
+            .args(["clone", "-q"])
+            .arg(&remote)
+            .arg(&source)
+            .output()
+            .unwrap();
+        assert!(output.status.success());
+
+        // 中心库条目 = symlink 指向源目录（vs. 复制式安装的真实目录）
+        vibe_fs::create_symlink(&source, &library_link).expect("symlink 创建失败");
+
+        let mut origin = crate::models::origin::SkillOrigin {
+            method: SOURCE_METHOD_GIT.to_string(),
+            provider: Some("local".to_string()),
+            url: Some(source.to_string_lossy().to_string()),
+            commit: git_output(&source, &["rev-parse", "HEAD"]),
+            branch: Some("main".to_string()),
+            installed_at: datetime::chrono_now(),
+            installed_by: Some("test".to_string()),
+            trust_level: "explicit".to_string(),
+            source_path: Some(source.to_string_lossy().to_string()),
+            command: None,
+            update_command: Some("git pull --ff-only".to_string()),
+            refresh_command: Some("git pull --ff-only".to_string()),
+            package_name: None,
+            version: None,
+            sync_mode: Some("reference".to_string()),
+            last_checked_at: None,
+        };
+
+        let result = update_from_git_source(&library_link, "mock-skill", &mut origin, false);
+        assert!(
+            result.is_ok(),
+            "symlink 指向源时应正常更新（pull + 刷新 origin），实际：{:?}",
+            result.err()
+        );
+        assert!(origin.last_checked_at.is_some());
+
+        fs::remove_dir_all(root).unwrap();
+    }
+
     #[test]
     fn is_skills_cli_token_matches_versioned() {
         assert!(is_skills_cli_token("skills"));
@@ -3220,5 +3340,209 @@ mod tests {
         // 不含 skills 目录段的路径应报错而不是 panic
         let err = resolve_current_plugin_skill_path(Path::new("C:/not/a/plugin/skill"));
         assert!(err.is_err());
+    }
+
+    /// 构造与真实 Claude 插件缓存一致的目录结构：
+    /// plugins/cache/{marketplace}/{plugin}/{version}/[.claude-plugin|.orphaned_at|skills]/...
+    /// 复现 wps-docs 多版本缓存 + 认领失败问题。
+    struct FakeClaudeCache {
+        root: std::path::PathBuf,
+    }
+
+    impl FakeClaudeCache {
+        fn new() -> Self {
+            let root = std::env::temp_dir().join(format!("qs-vibe-mg-claude-cache-{}", Uuid::new_v4()));
+            let skill_dir = |version: &str| {
+                root.join("plugins")
+                    .join("cache")
+                    .join("r-d-center")
+                    .join("wps-docs")
+                    .join(version)
+                    .join("skills")
+                    .join("custom-wps365-doc")
+            };
+            // 活跃版本 1.0.0：带 .claude-plugin 标记
+            fs::create_dir_all(&skill_dir("1.0.0")).unwrap();
+            fs::write(
+                skill_dir("1.0.0").join("SKILL.md"),
+                "---\nname: custom-wps365-doc\ndescription: x\n---\n",
+            )
+            .unwrap();
+            fs::create_dir_all(
+                root.join("plugins")
+                    .join("cache")
+                    .join("r-d-center")
+                    .join("wps-docs")
+                    .join("1.0.0")
+                    .join(".claude-plugin"),
+            )
+            .unwrap();
+            fs::write(
+                root.join("plugins")
+                    .join("cache")
+                    .join("r-d-center")
+                    .join("wps-docs")
+                    .join("1.0.0")
+                    .join(".claude-plugin")
+                    .join("plugin.json"),
+                "{}",
+            )
+            .unwrap();
+            // 旧版本 0.1.0：已被官方标记孤儿（.orphaned_at）
+            fs::create_dir_all(&skill_dir("0.1.0")).unwrap();
+            fs::write(
+                skill_dir("0.1.0").join("SKILL.md"),
+                "---\nname: custom-wps365-doc\ndescription: old\n---\n",
+            )
+            .unwrap();
+            fs::write(
+                root.join("plugins")
+                    .join("cache")
+                    .join("r-d-center")
+                    .join("wps-docs")
+                    .join("0.1.0")
+                    .join(".orphaned_at"),
+                "1785506842911",
+            )
+            .unwrap();
+            // 官方活跃版本记录：installPath 指向 1.0.0
+            let install_path = root
+                .join("plugins")
+                .join("cache")
+                .join("r-d-center")
+                .join("wps-docs")
+                .join("1.0.0")
+                .to_string_lossy()
+                .replace('\\', "/");
+            fs::create_dir_all(root.join("plugins")).unwrap();
+            fs::write(
+                root.join("plugins").join("installed_plugins.json"),
+                format!(
+                    r#"{{"version":2,"plugins":{{"wps-docs@r-d-center":[{{"scope":"user","installPath":"{}","version":"1.0.0"}}]}}}}"#,
+                    install_path
+                ),
+            )
+            .unwrap();
+            Self { root }
+        }
+
+        fn wps_docs_root(&self) -> std::path::PathBuf {
+            self.root
+                .join("plugins")
+                .join("cache")
+                .join("r-d-center")
+                .join("wps-docs")
+        }
+    }
+
+    impl Drop for FakeClaudeCache {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.root);
+        }
+    }
+
+    #[test]
+    fn resolve_plugin_skill_path_from_versioned_source_path() {
+        // 扫描器只会扫活跃版本，source.path 形如 cache/{m}/{p}/{v}/skills/{skill}（已含版本段）。
+        // 回归：此类路径此前被误当旧布局，二次拼接 skills 段导致解析失败
+        //（真实报错：No valid plugin source found for skill custom-wps365-doc）。
+        static ENV_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+        let _guard = ENV_LOCK.lock().unwrap();
+        let cache = FakeClaudeCache::new();
+        std::env::set_var("CLAUDE_CONFIG_DIR", &cache.root);
+
+        let source = cache
+            .wps_docs_root()
+            .join("1.0.0")
+            .join("skills")
+            .join("custom-wps365-doc");
+        let resolved = resolve_current_plugin_skill_path(&source).expect("版本化路径应解析成功");
+        assert_eq!(resolved, source);
+
+        // stale origin：记录的路径在已被孤儿化的 0.1.0，仍应解析回当前活跃版本 1.0.0
+        let stale = cache
+            .wps_docs_root()
+            .join("0.1.0")
+            .join("skills")
+            .join("custom-wps365-doc");
+        let resolved = resolve_current_plugin_skill_path(&stale).expect("孤儿版本路径应重解析到活跃版本");
+        assert_eq!(resolved, source);
+    }
+
+    #[test]
+    fn resolve_plugin_skill_path_fallback_to_highest_version() {
+        // 无 installed_plugins.json 记录时退化为「取最高非孤儿版本」
+        static ENV_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+        let _guard = ENV_LOCK.lock().unwrap();
+        let cache = FakeClaudeCache::new();
+        std::env::set_var("CLAUDE_CONFIG_DIR", &cache.root);
+        std::fs::remove_file(
+            cache.root.join("plugins").join("installed_plugins.json"),
+        )
+        .unwrap();
+
+        let source = cache
+            .wps_docs_root()
+            .join("1.0.0")
+            .join("skills")
+            .join("custom-wps365-doc");
+        let resolved = resolve_current_plugin_skill_path(&source).expect("无官方记录应回退到最高版本");
+        assert_eq!(resolved, source);
+    }
+
+    #[test]
+    fn resolve_plugin_skill_path_legacy_layout() {
+        // 旧布局：cache/{m}/{p}/skills/{skill}，无版本目录 → 原样返回自身
+        static ENV_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+        let _guard = ENV_LOCK.lock().unwrap();
+        let cache = FakeClaudeCache::new();
+        std::env::set_var("CLAUDE_CONFIG_DIR", &cache.root);
+
+        let legacy = cache
+            .root
+            .join("plugins")
+            .join("cache")
+            .join("r-d-center")
+            .join("legacy-plugin")
+            .join("skills")
+            .join("legacy-skill");
+        fs::create_dir_all(&legacy).unwrap();
+        fs::write(
+            legacy.join("SKILL.md"),
+            "---\nname: legacy-skill\ndescription: old-layout\n---\n",
+        )
+        .unwrap();
+
+        let resolved = resolve_current_plugin_skill_path(&legacy).expect("旧布局应原样解析");
+        assert_eq!(resolved, legacy);
+    }
+
+    #[test]
+    fn resolve_plugin_skill_path_codex_versioned_layout() {
+        // Codex 缓存无 .claude-plugin 标记：cache/{m}/{p}/{v}/skills/{skill}
+        // 依赖结构判定（父目录含其它带 skills 的目录）识别版本目录
+        static ENV_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+        let _guard = ENV_LOCK.lock().unwrap();
+        let cache = FakeClaudeCache::new();
+        std::env::set_var("CLAUDE_CONFIG_DIR", &cache.root);
+
+        let plugin_root = cache
+            .root
+            .join("plugins")
+            .join("cache")
+            .join("codex-market")
+            .join("visualize");
+        for v in ["1.0.15", "1.0.16"] {
+            fs::create_dir_all(plugin_root.join(v).join("skills").join("chart-gen")).unwrap();
+            fs::write(
+                plugin_root.join(v).join("skills").join("chart-gen").join("SKILL.md"),
+                "---\nname: chart-gen\ndescription: x\n---\n",
+            )
+            .unwrap();
+        }
+
+        let source = plugin_root.join("1.0.16").join("skills").join("chart-gen");
+        let resolved = resolve_current_plugin_skill_path(&source).expect("Codex 版本化路径应解析成功");
+        assert_eq!(resolved, source);
     }
 }
