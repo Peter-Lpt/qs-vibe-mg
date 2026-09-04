@@ -477,8 +477,11 @@ async function adoptToProject(skill: Skill, root: string, subdir: string) {
 }
 
 /**
- * 项目上下文主按钮（§7.6 子目录隐式解析）：
- * ① 该 root 下此技能已存在的子目录 → ② 唯一已存在子目录 → ③ 记忆默认 subdir → ④ 弹选择器选一次并记忆
+ * 项目上下文主按钮（§7.6 子目录隐式解析，认领语义版）：
+ * ② 唯一已存在子目录 → ③ 记忆默认 subdir → ④ 弹选择器选一次并记忆。
+ * 审查 P2-3：规则①（同名已存在目录）对「认领」不成立——认领到已存在位置必撞后端
+ * D4 拒绝（认领≠分发/更新，没有就地覆盖语义）；已部署技能默认视图本就排除，
+ * 用户经「显示已部署」重走认领时按新位置解析，命中同位置会得到明确的 D4 引导。
  */
 async function handleAdoptScope(skill: Skill) {
   const root = scopeRoot.value;
@@ -487,15 +490,6 @@ async function handleAdoptScope(skill: Skill) {
     await projectsStore.fetchTargets(true);
   }
   const targets = projectsStore.targetsForRoot(root);
-  // ① 该技能在此 root 已有副本的位置（project_deployments 元素 = `${root}/${subdir}`，root 配置原样）
-  const prefix = normalizeProjectPath(root).replace(/\/+$/, "") + "/";
-  const hit = (skill.project_deployments ?? [])
-    .map((d) => normalizeProjectPath(d))
-    .find((d) => d.startsWith(prefix) && d.length > prefix.length);
-  if (hit) {
-    await adoptToProject(skill, root, hit.slice(prefix.length));
-    return;
-  }
   // ② 项目仅有一个已存在技能子目录
   const existing = targets.filter((t) => t.exists);
   if (existing.length === 1) {

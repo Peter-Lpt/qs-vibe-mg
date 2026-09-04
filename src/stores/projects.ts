@@ -30,12 +30,16 @@ export const useProjectsStore = defineStore("projects", () => {
   // 竞态守卫：与 skills / agents store 同型——慢的旧响应不得覆盖新响应
   let listRequestId = 0;
 
-  async function fetchTargets(includeMissing = false) {
+  async function fetchTargets(includeMissing = true) {
     const requestId = ++listRequestId;
     loading.value = true;
     error.value = null;
     try {
-      // 后端参数名 include_missing → Tauri IPC 按 camelCase 传递
+      // 后端参数名 include_missing → Tauri IPC 按 camelCase 传递。
+      // v0.4 审查 P1-1：缓存默认取全量集合（含 exists=false 的「将创建」候选）——
+      // existing-only 缓存会让零技能子目录的新项目根在分发/直装/认领选择器里死锁
+      // （store 只有非空数据，UI 的 targets.length===0 补拉守卫永不触发）。
+      // 「将创建」行由 store 统一持有；需要真实目录的消费者自行按 exists 过滤。
       const result = await invoke<ProjectTarget[]>("list_project_targets", { includeMissing });
       if (requestId !== listRequestId) return;
       targets.value = result;
@@ -46,7 +50,7 @@ export const useProjectsStore = defineStore("projects", () => {
     }
   }
 
-  /** 强制刷新：连带列出不存在的候选目录（exists=false，分发时会自动创建） */
+  /** 强制刷新（与 fetchTargets 同义：缓存全量集合） */
   async function refresh() {
     await fetchTargets(true);
   }
@@ -92,7 +96,8 @@ export const useProjectsStore = defineStore("projects", () => {
     return skill;
   }
 
-  /** 摘链：断开项目位置指向库的链接，保留项目副本；返回被摘除的路径 */
+  /** 摘链：断开项目位置指向库的链接并保留独立副本；后端返回落位模式（"copy"）。
+   * 审查 P2-10a：v0.4 起项目上下文内 UI 直接经本 action，原「返回路径」语义已不适用 */
   async function detachProjectLink(
     skillId: string,
     target: ProjectDeploymentTarget

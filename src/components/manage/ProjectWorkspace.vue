@@ -19,7 +19,9 @@ import type {
   Skill,
 } from "../../types";
 import SkillDetail from "./SkillDetail.vue";
+import InstallDialog from "../skills/InstallDialog.vue";
 import ConfirmDialog from "../common/ConfirmDialog.vue";
+import AppDialog from "../common/AppDialog.vue";
 
 /**
  * v0.4（§7.6，D8/D9）：项目工作区——项目上下文的主界面。
@@ -42,7 +44,8 @@ const rootName = computed(() => {
   return parts[parts.length - 1] || root.value;
 });
 
-/** 当前项目根下的目标位置（含 exists=false：解析子目录时要知道哪些已存在） */
+/** 当前项目根下的目标位置（store 缓存全量集合：含 exists=false 的「将创建」候选；
+ * 解析已存在目录的消费者一律走 existingTargets） */
 const rootTargets = computed(() => projectsStore.targets.filter((tg) => tg.root === root.value));
 const existingTargets = computed(() => rootTargets.value.filter((tg) => tg.exists));
 const primarySubdir = computed(() => {
@@ -114,6 +117,7 @@ const selectedProject = ref<Set<string>>(new Set());
 const selectedDeploy = ref<Set<string>>(new Set());
 const busy = ref(false);
 const expandedSkillId = ref<string | null>(null);
+const showInstall = ref(false);
 
 // ── 子目录解析（§7.6：同名所在目录 > 唯一已存在 > project_subdir_defaults） ──
 function resolveTargetFor(skillId: string, _action: "deploy" | "import" | "detach" | "remove"): ProjectDeploymentTarget | null {
@@ -130,6 +134,7 @@ function resolveTargetFor(skillId: string, _action: "deploy" | "import" | "detac
 
 // 子目录待选弹窗（解析不出时让用户选一次并记忆）
 const subdirPickerOpen = ref(false);
+
 const subdirPickerIntent = ref<{ skillIds: string[]; action: "deploy" | "import" | "detach" | "remove" } | null>(null);
 /** 记忆默认子目录：经 projects store 的 setSubdirDefault（M3-D 契约）；
  *  action 缺席时静默跳过（本次选择仍生效，不打断操作） */
@@ -250,16 +255,31 @@ async function runBatch(skillIds: string[], action: "deploy" | "import" | "detac
   let done = 0;
   const errors: string[] = [];
   for (const id of skillIds) {
-    const target = action === "deploy"
-      ? { root: root.value, subdir }
-      : resolveTargetFor(id, action) ?? { root: root.value, subdir };
-    try {
-      const opts = action === "deploy" ? { force: false } : {};
-      const out = await runActionOnTarget(id, action as ProjectAction, target, opts);
-      if (out.warning) errors.push(`${id}: ${out.warning}`);
-      done += 1;
-    } catch (e: unknown) {
-      errors.push(`${id}: ${String(e)}`);
+    // P2-2：remove 意图展开为「技能 × 该根下全部命中位置」（多子目录双副本时
+    // 只删首个位置会漏删且计数虚报）；其余动作按解析规则单目标执行
+    const targets: ProjectDeploymentTarget[] =
+      action === "remove"
+        ? (() => {
+            const skill = skillsStore.skills.find((s) => s.id === id);
+            if (!skill) return [];
+            return getProjectStatuses(skill, rootTargets.value)
+              .filter((st) => st.state !== "not-deployed")
+              .map((st) => ({ root: root.value, subdir: st.target.subdir }));
+          })()
+        : [
+            action === "deploy"
+              ? { root: root.value, subdir }
+              : resolveTargetFor(id, action) ?? { root: root.value, subdir },
+          ];
+    for (const target of targets) {
+      try {
+        const opts = action === "deploy" ? { force: false } : {};
+        const out = await runActionOnTarget(id, action as ProjectAction, target, opts);
+        if (out.warning) errors.push(`${id}/${target.subdir}: ${out.warning}`);
+        done += 1;
+      } catch (e: unknown) {
+        errors.push(`${id}/${target.subdir}: ${String(e)}`);
+      }
     }
   }
   busy.value = false;
@@ -419,8 +439,19 @@ function displayPath(p: string): string {
         >
           {{ t(deployMode === "symlink" ? "projects.deployModeSymlink" : "projects.deployModeCopy") }}
         </span>
+        <!-- 审查 P2-4：项目上下文内安装入口（InstallDialog 预选当前项目） -->
+        <button
+          type="button"
+          class="inline-flex items-center gap-1 rounded-md px-2.5 py-1 text-[11px] font-medium cursor-pointer"
+          style="background: var(--c-primary); color: white;"
+          @click="showInstall = true"
+        >
+          <Plus :size="12" />
+          {{ t("skills.install") }}
+        </button>
       </div>
     </section>
+    <InstallDialog v-if="showInstall" @close="showInstall = false" />
 
     <!-- 搜索 -->
     <div class="relative">
@@ -493,6 +524,18 @@ function displayPath(p: string): string {
             </button>
             <span class="ml-auto flex shrink-0 items-center gap-1">
               <template v-for="st in row.statuses" :key="'a-' + st.target.path">
+                <!-- remove-copy 仅 match 态露出（其余状态在状态机里有专属动作，避免一行双删除） -->
+                <button
+                  v-if="st.state === 'match' && st.source && !st.source.is_symlink"
+                  type="button"
+                  class="src-action"
+                  style="color: var(--c-danger);"
+                  :title="t('projects.actionRemoveCopy')"
+                  :disabled="busy"
+                  @click.stop="onRowAction(row, st, 'remove-copy')"
+                >
+                  <Trash2 :size="12" />
+                </button>
                 <button
                   v-for="act in st.actions.filter((a) => a !== 'remove-copy')"
                   :key="act"
@@ -612,34 +655,30 @@ function displayPath(p: string): string {
       @cancel="pendingBatchRemove = false"
     />
 
-    <!-- 子目录选择器（解析不出默认落点时让用户选一次并记忆，§7.6） -->
-    <Teleport to="body">
-      <div
-        v-if="subdirPickerOpen"
-        class="modal-backdrop fixed inset-0 z-50 flex items-center justify-center p-4"
-        role="dialog"
-        aria-modal="true"
-        @click.self="subdirPickerOpen = false"
-      >
-        <div class="modal-shell w-full max-w-sm p-4 space-y-2">
-          <h3 class="text-sm font-semibold" style="color: var(--c-text);">{{ t("projects.subdirLabel") }}</h3>
-          <p class="text-[11px]" style="color: var(--c-text-secondary);">{{ t("projects.pickSubdirOnce") }}</p>
-          <button
-            v-for="tg in rootTargets"
-            :key="tg.subdir"
-            type="button"
-            class="flex w-full items-center gap-2 rounded-md border px-3 py-2 text-left text-xs cursor-pointer hover:bg-[var(--c-surface-hover)]"
-            style="border-color: var(--c-border); color: var(--c-text);"
-            @click="chooseSubdir(tg.subdir)"
-          >
-            <Folder :size="13" style="color: var(--c-text-secondary);" />
-            <span class="flex-1">{{ tg.subdir }}</span>
-            <span v-if="tg.exists" class="text-[10px]" style="color: var(--c-success);">{{ t("projects.skillCount", { count: tg.skill_count }) }}</span>
-            <span v-else class="text-[10px]" style="color: var(--c-text-tertiary);">{{ t("skills.install_subdir_will_create") }}</span>
-          </button>
-        </div>
+    <!-- 子目录选择器（解析不出默认落点时让用户选一次并记忆，§7.6；
+         审查 P2-5：AppDialog 自带 Esc 栈 + 焦点陷阱，v-if 挂载使栈时序正确） -->
+    <AppDialog
+      v-if="subdirPickerOpen"
+      :title="t('projects.pickSubdirOnce')"
+      size="sm"
+      @close="subdirPickerOpen = false; subdirPickerIntent = null"
+    >
+      <div class="space-y-2">
+        <button
+          v-for="tg in rootTargets"
+          :key="tg.subdir"
+          type="button"
+          class="flex w-full items-center gap-2 rounded-md border px-3 py-2 text-left text-xs cursor-pointer hover:bg-[var(--c-surface-hover)]"
+          style="border-color: var(--c-border); color: var(--c-text);"
+          @click="chooseSubdir(tg.subdir)"
+        >
+          <Folder :size="13" style="color: var(--c-text-secondary);" />
+          <span class="flex-1">{{ tg.subdir }}</span>
+          <span v-if="tg.exists" class="text-[10px]" style="color: var(--c-success);">{{ t("projects.skillCount", { count: tg.skill_count }) }}</span>
+          <span v-else class="text-[10px]" style="color: var(--c-text-tertiary);">{{ t("skills.install_subdir_will_create") }}</span>
+        </button>
       </div>
-    </Teleport>
+    </AppDialog>
   </div>
 </template>
 

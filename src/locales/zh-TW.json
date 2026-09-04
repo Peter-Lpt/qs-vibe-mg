@@ -667,6 +667,7 @@
     "conflictProjectHint": "專案副本的差異請在下方「專案副本」分區處理（漂移不是同名衝突）。",
     "updateCopySuccess": "專案副本已更新為庫版本（{name}）",
     "confirmUpdateCopy": "用庫版本覆蓋專案副本「{skill}」？專案內的本地修改將先進入回收桶，可復原找回。",
-    "batchRemoveConfirm": "將移除本專案中選取的 {count} 個技能副本（{name}）。真實副本先進回收桶可復原，連結僅摘除。"
+    "batchRemoveConfirm": "將移除本專案中選取的 {count} 個技能副本（{name}）。真實副本先進回收桶可復原，連結僅摘除。",
+    "deployModeDefaultOption": "跟隨設定（預設）"
   }
 }

@@ -419,11 +419,17 @@ pub fn restore_snapshot(snapshot: &Path, dest: &Path) -> Result<(), VibeError> {
     if let Some(parent) = dest.parent() {
         fs::create_dir_all(parent)?;
     }
-    if vibe_fs::is_symlink(snapshot) {
-        // 快照是链接：按其记录的目标重建（悬空链接也允许恢复——用户可能稍后挂回根）
+    if vibe_fs::is_link(snapshot) {
+        // 快照是链接（symlink 或 Windows junction）：按其记录的目标重建原形态，
+        // 不物化成目录副本（审查 P2-1）。恢复落点位于项目沙箱内时禁用 junction
+        // 回退（§6.3-4 项目语义不因撤销而破口）；悬空链接也允许恢复。
         let link_target = vibe_fs::read_link_target(snapshot)?;
         vibe_fs::remove_symlink(snapshot)?;
-        vibe_fs::create_symlink(&link_target, dest)?;
+        if target::is_within_any_configured_project(dest) {
+            vibe_fs::create_symlink_no_junction(&link_target, dest)?;
+        } else {
+            vibe_fs::create_symlink(&link_target, dest)?;
+        }
         return Ok(());
     }
     if snapshot.is_dir() {
@@ -637,7 +643,18 @@ pub fn perform_undo(entry: &HistoryEntry) -> Result<(), VibeError> {
                 // 撤销前用户又放了真实目录：先归档不静默销毁
                 snapshot_into_trash(&dest, "undo-import-linked", &entry.skill_id)?;
             }
-            restore_snapshot(Path::new(snapshot), &dest)?;
+            // 审查 P2-9：重试安全——若快照已被上一次半途 undo 消费（restore 成功、
+            // 删库失败后重放），且 dest 已有内容，则跳过恢复直接进入收尾删库；
+            // 快照不存在且 dest 空才报致命错误
+            let snapshot_path = Path::new(snapshot);
+            if snapshot_path.exists() || vibe_fs::is_link(snapshot_path) {
+                restore_snapshot(snapshot_path, &dest)?;
+            } else if !dest.exists() {
+                return Err(VibeError::Path(format!(
+                    "快照不存在且项目位置为空，无法安全恢复：{}",
+                    snapshot
+                )));
+            }
             do_delete_skill(&entry.skill_id)?;
             crate::utils::config::invalidate_agents_cache();
             Ok(())

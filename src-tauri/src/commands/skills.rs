@@ -170,7 +170,7 @@ pub(crate) fn list_skills_sync() -> Result<Vec<Skill>, VibeError> {
                 plugin_source: None,
                 plugin_enabled: None, // regular skills 不需要这个字段
                 adopted: false,
-                project_deployments: Vec::new(),
+        project_deployments: Vec::new(),
             }
         })
         .collect();
@@ -273,7 +273,7 @@ pub fn list_plugin_skills_sync() -> Result<Vec<Skill>, VibeError> {
                 plugin_source,
                 plugin_enabled,
                 adopted: false,
-                project_deployments: Vec::new(),
+        project_deployments: Vec::new(),
             }
         })
         .collect();
@@ -1209,7 +1209,7 @@ fn update_plugin_skills_from_marketplace_sync(marketplace: String) -> Result<Vec
                         None,
                         None,
                         Some("update"),
-                        Some(&snapshot.to_string_lossy().to_string()),
+                        Some(snapshot.to_string_lossy().as_ref()),
                     ) {
                         warn!("Failed to record Update action: {}", e);
                     }
@@ -1553,10 +1553,13 @@ fn install_skill_from_git_url(
         install_skill_from_materialized_source(&install_root, reference, origin, project_target)
     })();
 
-    if result.is_err() {
+    // 审查 P2-8：项目直装成功后 managed clone 无人引用（库路径才靠 origin 维系），
+    // 一并清理避免重复安装累积孤儿目录
+    if result.is_err() || project_target.is_some() {
         let _ = remove_path(&source_root);
     }
 
+    #[allow(clippy::let_and_return)] // 尾表达式即 result，保留可读的清理段结构
     result
 }
 
@@ -1593,10 +1596,13 @@ fn install_skill_from_git_url_with_skill(
         install_skill_from_materialized_source(&install_root, reference, origin, project_target)
     })();
 
-    if result.is_err() {
+    // 审查 P2-8：项目直装成功后 managed clone 无人引用（库路径才靠 origin 维系），
+    // 一并清理避免重复安装累积孤儿目录
+    if result.is_err() || project_target.is_some() {
         let _ = remove_path(&source_root);
     }
 
+    #[allow(clippy::let_and_return)] // 尾表达式即 result，保留可读的清理段结构
     result
 }
 
@@ -2011,7 +2017,7 @@ fn install_skill_from_materialized_source(
         plugin_source: None,
         plugin_enabled: None,
         adopted: false,
-                project_deployments: Vec::new(),
+        project_deployments: Vec::new(),
     })
 }
 
@@ -2126,7 +2132,7 @@ fn update_skill_sync(skill_id: String, force: bool) -> Result<Skill, VibeError> 
                 None,
                 None,
                 Some("update"),
-                Some(&snapshot.to_string_lossy().to_string()),
+                Some(snapshot.to_string_lossy().as_ref()),
             ) {
                 warn!("Failed to record Update action: {}", e);
             }
@@ -3878,4 +3884,76 @@ mod project_scope_tests {
         let err = adopt_plugin_skill_sync("whatever-skill".into(), Some(t)).unwrap_err();
         assert!(err.to_string().contains("project_roots"), "{:?}", err);
     }
+
+    /// 构造 legacy 布局插件缓存并指向 CLAUDE_CONFIG_DIR，返回 (cache_root, skill_source_path)
+    fn fake_legacy_plugin_skill(label: &str, skill_name: &str) -> (PathBuf, PathBuf) {
+        let root = unique_tmp(label);
+        let plugin_root = root
+            .join("plugins")
+            .join("cache")
+            .join("test-market")
+            .join("test-plugin");
+        let skill_dir = plugin_root.join("skills").join(skill_name);
+        fs::create_dir_all(&skill_dir).unwrap();
+        fs::write(
+            skill_dir.join("SKILL.md"),
+            format!("---\nname: {}\ndescription: plugin-made\n---\n", skill_name),
+        )
+        .unwrap();
+        (root, skill_dir)
+    }
+
+    #[test]
+    fn adopt_plugin_skill_to_project_lands_copy_without_origin_and_blocks_duplicates() {
+        // Sandbox::new 内部持全局 env_lock 到 drop——其存续期内可安全 set_var；
+        // 不能再显式加锁（std Mutex 不可重入，显式嵌套即死锁）
+        let project = unique_tmp("adoptroot");
+        let sandbox = Sandbox::new(&[project.as_path()]);
+        let (cache_root, _skill_dir) = fake_legacy_plugin_skill("adoptcache", "pk-skill");
+        let empty_codex = unique_tmp("empty-codex");
+        fs::create_dir_all(&empty_codex).unwrap();
+        let prev_claude = std::env::var_os("CLAUDE_CONFIG_DIR");
+        let prev_codex = std::env::var_os("CODEX_HOME");
+        std::env::set_var("CLAUDE_CONFIG_DIR", &cache_root);
+        std::env::set_var("CODEX_HOME", &empty_codex);
+        let root_raw = project.to_string_lossy().replace('\\', "/");
+
+        let outcome = (|| -> Result<(), VibeError> {
+            let target = SyncTarget::Project {
+                root: root_raw.clone(),
+                subdir: ".claude/skills".into(),
+            };
+            adopt_plugin_skill_sync("pk-skill".into(), Some(target)).map(|_| ())?;
+            let dest = project.join(".claude/skills/pk-skill");
+            assert!(dest.join("SKILL.md").exists(), "项目内应出现真实副本");
+            assert!(!sandbox.vibe_skill("pk-skill").exists(), "库内不应落位");
+            assert!(!dest.join(".vibe-origin.json").exists(), "D3：项目内无 vibe 状态文件");
+            assert!(!dest.join(".vibe-origin").exists());
+            // D4：目标已存在 → 中文引导错误（拒绝而非静默覆盖）
+            let err = adopt_plugin_skill_sync(
+                "pk-skill".into(),
+                Some(SyncTarget::Project { root: root_raw, subdir: ".claude/skills".into() }),
+            )
+            .unwrap_err();
+            assert!(err.to_string().contains("认领到库"), "D4 文案应引导改认领到库：{}", err);
+            // 历史：InstallToProject + 目标字段
+            let store = crate::utils::history::load_history().unwrap();
+            let e = store.entries.last().unwrap();
+            assert_eq!(e.action, HistoryAction::InstallToProject);
+            Ok(())
+        })();
+
+        match &prev_claude {
+            Some(v) => std::env::set_var("CLAUDE_CONFIG_DIR", v),
+            None => std::env::remove_var("CLAUDE_CONFIG_DIR"),
+        }
+        match &prev_codex {
+            Some(v) => std::env::set_var("CODEX_HOME", v),
+            None => std::env::remove_var("CODEX_HOME"),
+        }
+        let _ = fs::remove_dir_all(&cache_root);
+        let _ = fs::remove_dir_all(&empty_codex);
+        outcome.expect("adopt-to-project flow");
+    }
+
 }

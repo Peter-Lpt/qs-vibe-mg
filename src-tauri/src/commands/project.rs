@@ -358,9 +358,16 @@ pub(crate) fn adopt_project_skill_to_library_sync(
         refresh_hash_cache(&vibe_path);
 
         if link_mode && !vibe_fs::is_link(&source) {
-            // 并入并转链：单一历史变体自带完整 undo（评审 P1-1）
+            // 并入并转链：单一历史变体自带完整 undo（评审 P1-1）。
+            // 审查 P1-2：建链失败（Windows 无开发者模式时 no-junction 必失败）
+            // 必须把项目副本放回原位，不留「副本已消失 + 无历史条目」半截态。
             let snapshot = snapshot_into_trash(&source, "project-deploys", skill_id)?;
-            vibe_fs::create_symlink_no_junction(&vibe_path, &source)?;
+            if let Err(e) = vibe_fs::create_symlink_no_junction(&vibe_path, &source) {
+                let _ = restore_snapshot_back(&snapshot, &source);
+                // 库副本是本次刚建的：撤销它也尽力而为（删前带 undo-install 快照）
+                let _ = std::fs::remove_dir_all(&vibe_path);
+                return Err(e);
+            }
             record_project_history(
                 HistoryAction::ImportProjectLinked,
                 skill_id,

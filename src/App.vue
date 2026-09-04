@@ -235,7 +235,7 @@ onUnmounted(() => {
            智能视图在侧边栏点击时已回落全局，这里只需判 scope -->
       <ProjectWorkspace
         v-if="appStore.isProjectScope && appStore.activeView !== 'history' && appStore.activeView !== 'settings' && appStore.activeView !== 'plugins'"
-        :key="'project-workspace'"
+        :key="'project-workspace:' + (appStore.scopeRoot || '')"
         @back-to-global="appStore.setScopeContext('global')"
       />
       <PluginSkillsView

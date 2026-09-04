@@ -667,6 +667,7 @@
     "conflictProjectHint": "项目副本的差异请在下方「项目副本」分区处理（漂移不是同名冲突）。",
     "updateCopySuccess": "项目副本已更新为库版本（{name}）",
     "confirmUpdateCopy": "用库版本覆盖项目副本「{skill}」？项目内的本地修改将先进入回收站，可撤销找回。",
-    "batchRemoveConfirm": "将移除本项目中选中的 {count} 个技能副本（{name}）。真实副本先进回收站可撤销，链接仅摘除。"
+    "batchRemoveConfirm": "将移除本项目中选中的 {count} 个技能副本（{name}）。真实副本先进回收站可撤销，链接仅摘除。",
+    "deployModeDefaultOption": "跟随设置（默认）"
   }
 }

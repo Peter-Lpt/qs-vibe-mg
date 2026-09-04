@@ -20,6 +20,7 @@ import {
 } from "../../composables/useSkillProjectStatus";
 import type { Skill, Agent, SkillSource, ProjectStatus, ProjectAction } from "../../types";
 import ConfirmDialog from "../common/ConfirmDialog.vue";
+import AppDialog from "../common/AppDialog.vue";
 
 const props = defineProps<{
   skill: Skill;
@@ -946,6 +947,7 @@ function targetKey(rootStr: string, sub: string): string {
 const allProjectTargets = computed(() => projectsStore.targets);
 async function openDeployDialog() {
   deployTargets.value = new Set();
+  deployModeChoice.value = null; // null = 跟随配置 project_deploy_mode_default
   showDeployDialog.value = true;
   // 「将创建」项也要可选：includeMissing=true 全量刷新
   await projectsStore.refresh();
@@ -956,6 +958,8 @@ function toggleDeployTarget(key: string) {
   else next.add(key);
   deployTargets.value = next;
 }
+// 审查 P2-10b：D1「对话框可单次覆盖分发模式」——初始值取配置默认
+const deployModeChoice = ref<"copy" | "symlink" | null>(null);
 async function executeBatchDeploy() {
   const out = projectsStore.targets
     .filter((t) => deployTargets.value.has(targetKey(t.root, t.subdir)))
@@ -963,17 +967,41 @@ async function executeBatchDeploy() {
   if (out.length === 0) return;
   projectBusy.value = "batch-deploy";
   try {
-    const result = await projectsStore.batchProjectAction(props.skill.id, out, "deploy");
-    if (result.errors.length > 0) {
-      toast.show(
-        t("manage.batch_result", { success: result.synced_count, error: result.errors.length }) +
-          " | " + result.errors.join(" | "),
-        "warning"
-      );
+    // 带单次模式覆盖时逐项走 sync_library_to_project（各自独立历史，撤销精确）；
+    // 未覆盖时保持批量命令单入口
+    if (deployModeChoice.value) {
+      let done = 0;
+      const errors: string[] = [];
+      for (const t1 of out) {
+        try {
+          const report = await projectsStore.syncLibraryToProject(props.skill.id, t1, {
+            mode: deployModeChoice.value,
+          });
+          if (report.warning) errors.push(`${t1.root}/${t1.subdir}: ${report.warning}`);
+          done += 1;
+        } catch (e: unknown) {
+          errors.push(`${t1.root}/${t1.subdir}: ${String(e)}`);
+        }
+      }
+      if (errors.length > 0) {
+        toast.show(t("manage.batch_result", { success: done, error: errors.length }) + " | " + errors.join(" | "), "warning");
+      } else {
+        toast.show(t("projects.batchDone", { count: done }), "success");
+        showDeployDialog.value = false;
+      }
     } else {
-      toast.show(t("projects.batchDone", { count: result.synced_count }), "success");
+      const result = await projectsStore.batchProjectAction(props.skill.id, out, "deploy");
+      if (result.errors.length > 0) {
+        toast.show(
+          t("manage.batch_result", { success: result.synced_count, error: result.errors.length }) +
+            " | " + result.errors.join(" | "),
+          "warning"
+        );
+      } else {
+        toast.show(t("projects.batchDone", { count: result.synced_count }), "success");
+        showDeployDialog.value = false;
+      }
     }
-    showDeployDialog.value = false;
   } catch (e: unknown) {
     toast.show(String(e), "error");
   } finally {
@@ -1239,8 +1267,18 @@ function getAgentNameFromPath(path: string): string {
           </div>
         </div>
       </template>
-      <div v-else class="px-3 py-2 text-[11px]" style="color: var(--c-text-secondary);">
-        {{ t("projects.noneForSkill") }}
+      <div v-else class="flex items-center gap-2 px-3 py-2 text-[11px]" style="color: var(--c-text-secondary);">
+        <span class="flex-1">{{ t("projects.noneForSkill") }}</span>
+        <button
+          v-if="vibeSource"
+          type="button"
+          class="shrink-0 inline-flex items-center gap-1 rounded-md px-2 py-1 text-[10px] cursor-pointer"
+          style="border: 1px solid var(--c-border); color: var(--c-text-secondary); background: var(--c-bg);"
+          @click.stop="openDeployDialog"
+        >
+          <DownloadCloud :size="10" />
+          {{ t("projects.deployToProjects") }}
+        </button>
       </div>
     </div>
 
@@ -1635,70 +1673,79 @@ function getAgentNameFromPath(path: string): string {
         </label>
       </template>
     </ConfirmDialog>
-    <!-- 跨项目分发对话框：显式复选目标（默认全不选），确认列绝对路径 -->
-    <Teleport to="body">
-      <div
-        v-if="showDeployDialog"
-        class="modal-backdrop fixed inset-0 z-50 flex items-center justify-center p-4"
-        role="dialog"
-        aria-modal="true"
-        :aria-label="t('projects.deployDialogTitle')"
-        @click.self="showDeployDialog = false"
-      >
-        <div class="modal-shell flex w-full max-w-md flex-col" style="max-height: 70vh;">
-          <div class="modal-header shrink-0">
-            <h3 class="text-sm font-semibold" style="color: var(--c-text);">
-              {{ t("projects.deployDialogTitle") }} · {{ skill.name || skill.id }}
-            </h3>
-            <button class="inline-flex h-7 w-7 cursor-pointer items-center justify-center rounded-md" style="color: var(--c-text-secondary);" @click="showDeployDialog = false">&times;</button>
+    <!-- 跨项目分发对话框：显式复选目标（默认全不选），确认列绝对路径；
+         审查 P2-5：换 AppDialog 接 Esc 栈；P2-10b：分发模式单次覆盖（默认随配置） -->
+    <AppDialog
+      v-if="showDeployDialog"
+      :title="`${t('projects.deployDialogTitle')} · ${skill.name || skill.id}`"
+      size="md"
+      @close="showDeployDialog = false"
+    >
+      <div class="space-y-3">
+        <p class="text-[11px]" style="color: var(--c-text-secondary);">
+          {{ t("projects.deployTargetHint") }} · {{ t("projects.copyAutoUpdateHint") }}
+        </p>
+        <div class="flex items-center gap-1.5 text-[11px]">
+          <span style="color: var(--c-text-secondary);">{{ t("projects.deployMode") }}:</span>
+          <select
+            v-model="deployModeChoice"
+            class="toolbar-control rounded-md px-2 py-1 text-[11px] outline-none"
+            style="background: var(--c-bg); color: var(--c-text); border: 1px solid var(--c-border);"
+          >
+            <option :value="null">{{ t("projects.deployModeDefaultOption") }}</option>
+            <option value="copy">{{ t("projects.deployModeCopy") }}</option>
+            <option value="symlink">{{ t("projects.deployModeSymlink") }}</option>
+          </select>
+          <span
+            v-if="deployModeChoice === 'symlink'"
+            class="text-[10px]"
+            style="color: var(--c-warning);"
+            :title="t('projects.deployModeSymlinkWarning')"
+          >
+            {{ t("projects.deployModeSymlinkWarning") }}
+          </span>
+        </div>
+        <div
+          v-for="group in projectsStore.listTargets"
+          :key="group.root"
+          class="rounded-md border"
+          style="border-color: var(--c-border);"
+        >
+          <div class="px-3 py-1.5 text-[11px] font-semibold truncate" style="color: var(--c-text); background: var(--c-surface-hover);" :title="group.root">
+            {{ rootDisplayName(group.root) }}
           </div>
-          <div class="min-h-0 flex-1 overflow-y-auto p-4 space-y-3">
-            <p class="text-[11px]" style="color: var(--c-text-secondary);">
-              {{ t("projects.deployTargetHint") }} · {{ t("projects.copyAutoUpdateHint") }}
-            </p>
-            <div
-              v-for="group in projectsStore.listTargets"
-              :key="group.root"
-              class="rounded-md border"
-              style="border-color: var(--c-border);"
-            >
-              <div class="px-3 py-1.5 text-[11px] font-semibold truncate" style="color: var(--c-text); background: var(--c-surface-hover);" :title="group.root">
-                {{ rootDisplayName(group.root) }}
-              </div>
-              <label
-                v-for="t1 in group.targets"
-                :key="t1.path"
-                class="flex items-center gap-2 px-3 py-1.5 text-[11px] cursor-pointer hover:bg-[var(--c-surface-hover)]"
-                style="color: var(--c-text);"
-              >
-                <input
-                  type="checkbox"
-                  class="h-3.5 w-3.5 rounded"
-                  style="accent-color: var(--c-primary);"
-                  :checked="deployTargets.has(targetKey(t1.root, t1.subdir))"
-                  @change="toggleDeployTarget(targetKey(t1.root, t1.subdir))"
-                />
-                <span class="truncate flex-1" :title="t1.path">{{ t1.subdir }}</span>
-                <span v-if="!t1.exists" class="text-[10px] shrink-0" style="color: var(--c-text-tertiary);">{{ t("skills.install_subdir_will_create") }}</span>
-              </label>
-            </div>
-          </div>
-          <div class="flex shrink-0 items-center justify-end gap-2 border-t px-4 py-2.5" style="border-color: var(--c-border);">
-            <span class="mr-auto text-[11px]" style="color: var(--c-text-tertiary);">{{ deployTargets.size }} / {{ allProjectTargets.length }}</span>
-            <button class="rounded-md px-3 py-1.5 text-[11px] cursor-pointer" style="color: var(--c-text-secondary); border: 1px solid var(--c-border);" @click="showDeployDialog = false">{{ t("common.cancel") }}</button>
-            <button
-              class="inline-flex items-center gap-1.5 rounded-md px-4 py-1.5 text-[11px] font-medium cursor-pointer disabled:opacity-50"
-              style="background: var(--c-primary); color: white;"
-              :disabled="deployTargets.size === 0 || projectBusy === 'batch-deploy'"
-              @click="executeBatchDeploy"
-            >
-              <Loader2 v-if="projectBusy === 'batch-deploy'" :size="12" class="animate-spin" />
-              {{ t("projects.actionDeploy") }} ({{ deployTargets.size }})
-            </button>
-          </div>
+          <label
+            v-for="t1 in group.targets"
+            :key="t1.path"
+            class="flex items-center gap-2 px-3 py-1.5 text-[11px] cursor-pointer hover:bg-[var(--c-surface-hover)]"
+            style="color: var(--c-text);"
+          >
+            <input
+              type="checkbox"
+              class="h-3.5 w-3.5 rounded"
+              style="accent-color: var(--c-primary);"
+              :checked="deployTargets.has(targetKey(t1.root, t1.subdir))"
+              @change="toggleDeployTarget(targetKey(t1.root, t1.subdir))"
+            />
+            <span class="truncate flex-1" :title="t1.path">{{ t1.subdir }}</span>
+            <span v-if="!t1.exists" class="text-[10px] shrink-0" style="color: var(--c-text-tertiary);">{{ t("skills.install_subdir_will_create") }}</span>
+          </label>
         </div>
       </div>
-    </Teleport>
+      <template #footer>
+        <span class="mr-auto text-[11px]" style="color: var(--c-text-tertiary);">{{ deployTargets.size }} / {{ allProjectTargets.length }}</span>
+        <button class="rounded-md px-3 py-1.5 text-[11px] cursor-pointer" style="color: var(--c-text-secondary); border: 1px solid var(--c-border);" @click="showDeployDialog = false">{{ t("common.cancel") }}</button>
+        <button
+          class="inline-flex items-center gap-1.5 rounded-md px-4 py-1.5 text-[11px] font-medium cursor-pointer disabled:opacity-50"
+          style="background: var(--c-primary); color: white;"
+          :disabled="deployTargets.size === 0 || projectBusy === 'batch-deploy'"
+          @click="executeBatchDeploy"
+        >
+          <Loader2 v-if="projectBusy === 'batch-deploy'" :size="12" class="animate-spin" />
+          {{ t("projects.actionDeploy") }} ({{ deployTargets.size }})
+        </button>
+      </template>
+    </AppDialog>
     <ConfirmDialog
       v-if="showMultiRemoveConfirm"
       :title="t('manage.internal_conflict_keep_action')"

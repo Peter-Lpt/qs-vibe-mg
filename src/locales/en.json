@@ -667,6 +667,7 @@
     "conflictProjectHint": "Handle project-copy differences in the \"Project copies\" section below (drift is not a name conflict).",
     "updateCopySuccess": "Project copy updated to library version ({name})",
     "confirmUpdateCopy": "Overwrite the project copy of \"{skill}\" with the library version? Local edits are snapshotted to trash first and can be restored.",
-    "batchRemoveConfirm": "Remove {count} selected skill copies in this project ({name}). Real copies go to trash (undoable); links are just detached."
+    "batchRemoveConfirm": "Remove {count} selected skill copies in this project ({name}). Real copies go to trash (undoable); links are just detached.",
+    "deployModeDefaultOption": "Follow settings (default)"
   }
 }
