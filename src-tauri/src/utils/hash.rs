@@ -191,6 +191,12 @@ pub fn dir_hash_into(cache: &mut HashCache, dir: &Path) -> String {
     hash
 }
 
+/// ⚠ 本忽略列表是 v0.4「项目 copy-first 模型」的地基，改动会静默破坏：
+/// - D2/D3：并入库默认保留项目文件、项目目录内不写 `.vibe-origin.json`（溯源只留库内）——
+///   「库内有 origin 文件、项目副本没有」两侧哈希必须相等，copy-first 幂等
+///   （sync_library_to_project 的「副本一致 → no-op」）与漂移检测才成立；
+/// - `.git` 忽略同理保证项目副本带 git 元数据时仍可判等。
+/// 新增任何 vibe 状态文件都必须同步加入本列表 + `copy_skill_dir_all` 的跳过列表。
 fn is_hash_ignored_name(name: &str) -> bool {
     matches!(
         name,
@@ -240,6 +246,22 @@ mod tests {
         assert_eq!(cache.entries.len(), 1);
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn library_with_origin_equals_project_copy_without_origin() {
+        // v0.4 copy-first 幂等地基：库内写 .vibe-origin.json、项目副本不写 → 判等
+        let a = make_dir();
+        std::fs::write(a.join(".vibe-origin.json"), b"{\"method\":\"git\"}").unwrap();
+        std::fs::create_dir_all(a.join(".vibe-origin")).unwrap();
+        std::fs::write(a.join(".vibe-origin").join("x.json"), b"{}").unwrap();
+        let b = make_dir();
+        assert_eq!(dir_hash(&a), dir_hash(&b));
+        // 真实内容差异仍可检出
+        std::fs::write(b.join("extra.md"), b"drift").unwrap();
+        assert_ne!(dir_hash(&a), dir_hash(&b));
+        let _ = std::fs::remove_dir_all(&a);
+        let _ = std::fs::remove_dir_all(&b);
     }
 
     #[test]

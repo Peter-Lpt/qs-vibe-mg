@@ -22,6 +22,14 @@ pub struct Config {
     pub ui: UiConfig,
     #[serde(default)]
     pub history: HistoryConfig,
+    /// v0.4 D1：库→项目分发的默认模式（"copy" | "symlink"）。项目目录通常进 git，
+    /// 复制副本才可移植；symlink 为高级选项（对话框可单次覆盖）。
+    #[serde(default = "default_project_deploy_mode")]
+    pub project_deploy_mode_default: String,
+    /// v0.4 §7.6：每项目默认分发子目录（root → subdir）。
+    /// 分发时解析顺序：同名技能已存在的子目录 > 项目唯一已存在技能子目录 > 本映射。
+    #[serde(default)]
+    pub project_subdir_defaults: std::collections::HashMap<String, String>,
     /// 自定义 vibe-skills 目录路径（None 表示使用默认 ~/.vibe-skills/）
     #[serde(skip_serializing_if = "Option::is_none")]
     pub vibe_skills_path: Option<String>,
@@ -92,6 +100,10 @@ pub struct AgentConfig {
 
 fn default_sync_mode() -> String {
     "symlink".to_string()
+}
+
+fn default_project_deploy_mode() -> String {
+    "copy".to_string()
 }
 
 fn default_theme() -> String {
@@ -236,6 +248,8 @@ pub fn default_config() -> Config {
         project_roots: default_project_roots(),
         ui: UiConfig::default(),
         history: HistoryConfig::default(),
+        project_deploy_mode_default: default_project_deploy_mode(),
+        project_subdir_defaults: std::collections::HashMap::new(),
         vibe_skills_path: None,
     }
 }

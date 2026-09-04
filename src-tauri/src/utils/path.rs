@@ -2,8 +2,21 @@ use std::path::{Path, PathBuf};
 
 use crate::errors::VibeError;
 
+/// v0.4（M1 单测需求/评审遗漏-6）：vibe 目录测试注入点。
+/// 环境变量 `QS_VIBE_SKILLS_DIR` 非空时覆盖 vibe 根（配置/历史/trash 全部随迁）。
+/// 正常运行不设此变量；单测借此把 config/trash/历史根指向沙箱目录，
+/// 不再锚定真实 `~/.vibe-skills`。
+pub const VIBE_DIR_ENV: &str = "QS_VIBE_SKILLS_DIR";
+
 /// 获取 vibe-skills 目录路径（可配置）
 pub fn vibe_skills_dir() -> Result<PathBuf, VibeError> {
+    if let Some(value) = std::env::var_os(VIBE_DIR_ENV) {
+        let raw = value.to_string_lossy().trim().to_string();
+        if !raw.is_empty() {
+            return expand_tilde(&raw);
+        }
+    }
+
     let default_dir = default_vibe_skills_dir()?;
     let config_path = default_dir.join(".vibe-config.json");
 

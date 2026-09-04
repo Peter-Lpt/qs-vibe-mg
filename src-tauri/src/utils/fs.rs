@@ -57,13 +57,16 @@ pub fn copy_dir_all(src: &Path, dst: &Path) -> Result<(), VibeError> {
 }
 
 /// 递归复制 skill 目录，但跳过仓库元数据和来源记录文件。
+/// ⚠ 跳过列表必须与 `utils/hash.rs::is_hash_ignored_name` 保持一致（v0.4 copy-first 地基）：
+/// `.vibe-origin` sidecar 若被复制进项目目录，即违反 D3「项目内不写 vibe 状态文件」，
+/// 且会造成「复制后哈希不等 → 幂等失效」。
 pub fn copy_skill_dir_all(src: &Path, dst: &Path) -> Result<(), VibeError> {
     fs::create_dir_all(dst)?;
     for entry in fs::read_dir(src)? {
         let entry = entry?;
         let name = entry.file_name();
         let name = name.to_string_lossy();
-        if name == ".git" || name == ".vibe-origin.json" {
+        if name == ".git" || name == ".vibe-origin.json" || name == ".vibe-origin" {
             continue;
         }
         let ty = entry.file_type()?;
@@ -118,6 +121,24 @@ pub fn create_symlink_with_report(
     original: &Path,
     link: &Path,
 ) -> Result<LinkCreationReport, VibeError> {
+    create_symlink_report_with(original, link, true)
+}
+
+/// v0.4（D1/评审 P1-4）：项目作用域建链入口——Windows 下禁用 junction 回退。
+/// junction 进 git 会被当普通目录递归收录，比 symlink 物化成文本更糟；
+/// symlink 失败即整体报错，绝不静默降级。
+pub fn create_symlink_no_junction(
+    original: &Path,
+    link: &Path,
+) -> Result<LinkCreationReport, VibeError> {
+    create_symlink_report_with(original, link, false)
+}
+
+fn create_symlink_report_with(
+    original: &Path,
+    link: &Path,
+    allow_junction_fallback: bool,
+) -> Result<LinkCreationReport, VibeError> {
     // 确保 link 的父目录存在
     if let Some(parent) = link.parent() {
         if !parent.exists() {
@@ -161,11 +182,15 @@ pub fn create_symlink_with_report(
         });
     }
 
-    create_platform_link(original, link)
+    create_platform_link(original, link, allow_junction_fallback)
 }
 
 #[cfg(windows)]
-fn create_platform_link(original: &Path, link: &Path) -> Result<LinkCreationReport, VibeError> {
+fn create_platform_link(
+    original: &Path,
+    link: &Path,
+    allow_junction_fallback: bool,
+) -> Result<LinkCreationReport, VibeError> {
     let symlink_result = if original.is_dir() {
         std::os::windows::fs::symlink_dir(original, link)
     } else {
@@ -177,6 +202,12 @@ fn create_platform_link(original: &Path, link: &Path) -> Result<LinkCreationRepo
             mode: "symlink".to_string(),
             warning: None,
         }),
+        Err(symlink_error) if original.is_dir() && !allow_junction_fallback => {
+            Err(VibeError::Path(format!(
+                "项目作用域禁止 junction 回退（junction 进 git 会整棵收录，破坏可移植性）。symlink 创建失败原因：{}",
+                classify_io_error(&symlink_error)
+            )))
+        }
         Err(symlink_error) if original.is_dir() => {
             let junction_result = std::process::Command::new("cmd")
                 .arg("/C")
@@ -216,7 +247,11 @@ fn create_platform_link(original: &Path, link: &Path) -> Result<LinkCreationRepo
 }
 
 #[cfg(not(windows))]
-fn create_platform_link(original: &Path, link: &Path) -> Result<LinkCreationReport, VibeError> {
+fn create_platform_link(
+    original: &Path,
+    link: &Path,
+    _allow_junction_fallback: bool,
+) -> Result<LinkCreationReport, VibeError> {
     std::os::unix::fs::symlink(original, link).map_err(|e| {
         VibeError::Path(format!(
             "无法创建 symlink：{} -> {}。原因：{}",
@@ -516,5 +551,59 @@ mod tests {
         }
 
         cleanup(&dir);
+    }
+}
+// ===== v0.4 project-scope helper tests anchor =====
+#[cfg(test)]
+mod vibe_state_file_tests {
+    use super::*;
+
+    fn tmp_dir(label: &str) -> PathBuf {
+        let stamp = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let dir = std::env::temp_dir().join(format!("qs-vibe-fs-{}-{}", label, stamp));
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[test]
+    fn copy_skill_dir_all_skips_all_vibe_state_and_git() {
+        // D3 地基：库→项目复制绝不得把 vibe 状态文件带进项目目录
+        let src = tmp_dir("csrc");
+        std::fs::write(src.join("SKILL.md"), b"x").unwrap();
+        std::fs::write(src.join(".vibe-origin.json"), b"{}").unwrap();
+        std::fs::create_dir_all(src.join(".vibe-origin")).unwrap();
+        std::fs::write(src.join(".vibe-origin").join("a.json"), b"{}").unwrap();
+        std::fs::create_dir_all(src.join(".git")).unwrap();
+        std::fs::write(src.join(".git").join("HEAD"), b"ref").unwrap();
+        let dst = tmp_dir("cdst");
+        copy_skill_dir_all(&src, &dst).unwrap();
+        assert!(dst.join("SKILL.md").exists());
+        assert!(!dst.join(".vibe-origin.json").exists());
+        assert!(!dst.join(".vibe-origin").exists());
+        assert!(!dst.join(".git").exists());
+        let _ = std::fs::remove_dir_all(src);
+        let _ = std::fs::remove_dir_all(dst);
+    }
+
+    #[test]
+    fn clear_skill_dir_contents_preserves_git_and_origin() {
+        // 既有行为钉死（force 覆盖依赖它保溯源）
+        let dir = tmp_dir("clr");
+        std::fs::create_dir_all(dir.join("scripts")).unwrap();
+        std::fs::write(dir.join("scripts").join("a.sh"), b"x").unwrap();
+        std::fs::write(dir.join("old.md"), b"x").unwrap();
+        std::fs::write(dir.join(".vibe-origin.json"), b"{\"method\":\"git\"}").unwrap();
+        std::fs::create_dir_all(dir.join(".vibe-origin")).unwrap();
+        std::fs::create_dir_all(dir.join(".git")).unwrap();
+        clear_skill_dir_contents(&dir).unwrap();
+        assert!(!dir.join("old.md").exists());
+        assert!(!dir.join("scripts").exists());
+        assert!(dir.join(".vibe-origin.json").exists());
+        assert!(dir.join(".vibe-origin").exists());
+        assert!(dir.join(".git").exists());
+        let _ = std::fs::remove_dir_all(dir);
     }
 }

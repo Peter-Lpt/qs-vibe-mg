@@ -37,9 +37,18 @@ pub async fn update_config(
     max_history: Option<u32>,
     project_roots: Option<Vec<String>>,
     auto_check_updates: Option<bool>,
+    project_deploy_mode_default: Option<String>,
 ) -> Result<Config, VibeError> {
     tauri::async_runtime::spawn_blocking(move || {
-        update_config_sync(theme, locale, sync_mode_default, max_history, project_roots, auto_check_updates)
+        update_config_sync(
+            theme,
+            locale,
+            sync_mode_default,
+            max_history,
+            project_roots,
+            auto_check_updates,
+            project_deploy_mode_default,
+        )
     })
     .await
     .map_err(|error| VibeError::Path(format!("update_config task failed: {}", error)))?
@@ -52,6 +61,7 @@ fn update_config_sync(
     max_history: Option<u32>,
     project_roots: Option<Vec<String>>,
     auto_check_updates: Option<bool>,
+    project_deploy_mode_default: Option<String>,
 ) -> Result<Config, VibeError> {
     let mut config = load_config()?;
 
@@ -74,7 +84,49 @@ fn update_config_sync(
     if let Some(auto) = auto_check_updates {
         config.ui.auto_check_updates = auto;
     }
+    if let Some(mode) = project_deploy_mode_default {
+        // D1：白名单校验，脏值回退 copy
+        config.project_deploy_mode_default = match mode.as_str() {
+            "symlink" => "symlink",
+            _ => "copy",
+        }
+        .to_string();
+    }
 
+    save_config(&config)?;
+    Ok(config)
+}
+
+/// v0.4 §7.6：设置某项目根的默认分发子目录（subdir=None 清除该根的记忆项）。
+#[tauri::command]
+pub async fn set_project_subdir_default(
+    root: String,
+    subdir: Option<String>,
+) -> Result<Config, VibeError> {
+    tauri::async_runtime::spawn_blocking(move || set_project_subdir_default_sync(root, subdir))
+        .await
+        .map_err(|error| {
+            VibeError::Path(format!("set_project_subdir_default task failed: {}", error))
+        })?
+}
+
+fn set_project_subdir_default_sync(
+    root: String,
+    subdir: Option<String>,
+) -> Result<Config, VibeError> {
+    let mut config = load_config()?;
+    let normalized = crate::utils::target::normalize_root_str(&root);
+    match subdir {
+        Some(s) => {
+            if !crate::utils::path::PROJECT_SKILL_SUBDIRS.contains(&s.as_str()) {
+                return Err(VibeError::Path(format!("非法的项目技能子目录：{}", s)));
+            }
+            config.project_subdir_defaults.insert(normalized, s);
+        }
+        None => {
+            config.project_subdir_defaults.remove(&normalized);
+        }
+    }
     save_config(&config)?;
     Ok(config)
 }

@@ -62,6 +62,11 @@ pub struct Skill {
     /// 是否已认领到中心库（仅对 plugin skills 有效）
     #[serde(default)]
     pub adopted: bool,
+    /// v0.4（评审 P1-3）：已部署到哪些项目位置（仅 plugin skills 视图填充）。
+    /// 元素格式 `{root}/{subdir}`（root 为配置原样 normalize 字符串）。
+    /// 缺这个字段，项目认领的插件技能在插件视图永远显示「未认领」。
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub project_deployments: Vec<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

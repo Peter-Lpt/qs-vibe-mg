@@ -70,6 +70,8 @@ export interface Skill {
   plugin_enabled?: boolean;
   /** 是否已认领到中心库（仅对 plugin skills 有效） */
   adopted?: boolean;
+  /** v0.4：已分发到的项目位置清单，元素为 `${root}/${subdir}`（root 为配置原样字符串，可能含 ~） */
+  project_deployments?: string[];
 }
 
 export interface Agent {
@@ -94,6 +96,10 @@ export interface HistoryEntry {
   agent_id?: string;
   mode?: string;
   undone: boolean;
+  /** v0.4：项目类动作涉及的项目根（配置原样字符串，可能含 ~）；非项目动作为 null/缺省 */
+  target_root?: string | null;
+  /** v0.4：项目类动作涉及的技能子目录（如 .claude/skills）；非项目动作为 null/缺省 */
+  target_subdir?: string | null;
 }
 
 export interface AppConfig {
@@ -101,6 +107,10 @@ export interface AppConfig {
   sync_mode_default: string;
   agents: AgentConfig[];
   project_roots: string[];
+  /** v0.4：库→项目分发的默认方式（"copy" | "symlink"，默认 copy） */
+  project_deploy_mode_default?: string;
+  /** v0.4：各项目根的默认技能子目录（key 为 root 配置原样字符串 → value 为 subdir） */
+  project_subdir_defaults?: Record<string, string>;
   ui: {
     theme: string;
     locale: string;
@@ -146,3 +156,92 @@ export interface SkillIssue {
   issue_type: ConflictType;
   description: string;
 }
+
+// ==================== v0.4 项目级 Skill 管理 ====================
+
+/**
+ * 项目部署目标：某个项目根下的一个技能子目录位置。
+ * 后端 `list_project_targets` 返回该结构。
+ */
+export interface ProjectTarget {
+  /** 配置中的项目根，原样字符串（可能含 `~`，未展开） */
+  root: string;
+  /** 技能子目录：'.claude/skills' | '.agents/skills' | '.codex/skills' | '.github/skills' | 'skills' */
+  subdir: string;
+  /** 解析后的绝对路径（root + subdir） */
+  path: string;
+  /** 该目录当前是否真实存在于磁盘上 */
+  exists: boolean;
+  /** 该目录下已扫描到的技能数量（exists=false 时为 0） */
+  skill_count: number;
+}
+
+/**
+ * 描述一个目标项目位置的入参（sync/adopt/detach/batch 命令的参数体）。
+ * root 为配置原样字符串（与 ProjectTarget.root 一致，可能含 `~`）。
+ */
+export interface ProjectDeploymentTarget {
+  root: string;
+  subdir: string;
+}
+
+/**
+ * 单个项目操作的执行报告（`sync_library_to_project` 返回）。
+ */
+export interface OpReport {
+  /** 实际使用的方式："copy" | "symlink"（Windows 上 symlink 可能以 junction 实现，仍报 "symlink"） */
+  mode: string;
+  /** 非致命提示文案（如 symlink 权限不足回退 copy）；无则 null */
+  warning: string | null;
+  /** 是否为幂等命中（内容已一致、未做实际写入） */
+  idempotent: boolean;
+}
+
+/**
+ * 安装/认领的目标位置联合（v0.4 仅使用 project 分支；agent 分支为既有能力预留）。
+ * 后端 `SyncTarget` 序列化为 `{ kind, root, subdir }`（project）或 `{ kind, agent_id }`（agent）。
+ */
+export type SyncTarget =
+  | { kind: "project"; root: string; subdir: string }
+  | { kind: "agent"; agent_id: string };
+
+/**
+ * 六态模型的状态枚举（docs/v0.4 设计 §5.2）。
+ * `unknown` 表示库与该项目位置都没有该技能来源，调用方应过滤掉不渲染。
+ */
+export type ProjectState =
+  | "unknown"
+  | "not-deployed"
+  | "match"
+  | "drifted"
+  | "project-only"
+  | "linked"
+  | "broken-link";
+
+/**
+ * (skill, target) 组合算出的状态项。
+ * `labelKey` / `tooltipKey` 为可直接交给 `t()` 的 i18n key（见 useSkillProjectStatus）。
+ */
+export interface ProjectStatus {
+  /** 所属项目目标 */
+  target: ProjectTarget;
+  /** 计算出的状态 */
+  state: ProjectState;
+  /** 该状态下的可用动作（顺序即 UI 展示优先级） */
+  actions: ProjectAction[];
+  /** 命中该目标的项目来源（not-deployed 时为 null） */
+  source: SkillSource | null;
+  /** 状态标签 i18n key，如 `projects.stateDrifted` */
+  labelKey: string;
+  /** 状态 tooltip i18n key，如 `projects.stateTooltipDrifted` */
+  tooltipKey: string;
+}
+
+/** 项目位置上的可用动作 */
+export type ProjectAction =
+  | "deploy"
+  | "update-copy"
+  | "overwrite-library"
+  | "import"
+  | "detach"
+  | "remove-copy";

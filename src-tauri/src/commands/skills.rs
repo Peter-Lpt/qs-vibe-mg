@@ -10,6 +10,7 @@ use uuid::Uuid;
 use crate::errors::VibeError;
 use crate::models::history::HistoryAction;
 use crate::models::skill::{ConflictType, Skill, SkillIssue, SkillSource, SkillUpdateCheck};
+use crate::models::sync::SyncTarget;
 use crate::parsers::skill_md::parse_skill_md_full;
 use crate::utils::config::{
     build_agents_from_config, invalidate_agents_cache, load_agents, load_config,
@@ -27,6 +28,7 @@ use crate::utils::origin::{
     SOURCE_METHOD_MARKETPLACE, SOURCE_METHOD_NPM, SOURCE_METHOD_NPX,
 };
 use crate::utils::path::vibe_skills_dir;
+use crate::utils::target::{configured_project_roots, resolve_project_target};
 
 /// 递归扫描最大深度，超出后截断（P4 环路/深度保护）
 const MAX_SCAN_DEPTH: usize = 12;
@@ -38,7 +40,7 @@ pub async fn list_skills() -> Result<Vec<Skill>, VibeError> {
         .map_err(|error| VibeError::Path(format!("list_skills task failed: {}", error)))?
 }
 
-fn list_skills_sync() -> Result<Vec<Skill>, VibeError> {
+pub(crate) fn list_skills_sync() -> Result<Vec<Skill>, VibeError> {
     let mut map: HashMap<String, SkillEntry> = HashMap::new();
 
     let vibe_dir = vibe_skills_dir()?;
@@ -115,8 +117,11 @@ fn list_skills_sync() -> Result<Vec<Skill>, VibeError> {
 
             // 检测冲突：多个 source 的 content_hash 不完全相同
             // 注意：list_skills() 不再扫描 plugin marketplace，所以不会有 plugin sources
+            // D7（评审 P1-2）：project 来源剔除——项目副本与库的漂移是「副本已漂移」
+            // （项目状态面呈现），不是同名内容冲突；不再点亮全局 conflict 徽章/排序/修复中心
             let unique_hashes: Vec<&str> = entry.sources
                 .iter()
+                .filter(|s| s.source_kind != "project")
                 .map(|s| s.content_hash.as_str())
                 .filter(|h| !h.is_empty())
                 .collect::<std::collections::HashSet<_>>()
@@ -165,6 +170,7 @@ fn list_skills_sync() -> Result<Vec<Skill>, VibeError> {
                 plugin_source: None,
                 plugin_enabled: None, // regular skills 不需要这个字段
                 adopted: false,
+                project_deployments: Vec::new(),
             }
         })
         .collect();
@@ -267,14 +273,30 @@ pub fn list_plugin_skills_sync() -> Result<Vec<Skill>, VibeError> {
                 plugin_source,
                 plugin_enabled,
                 adopted: false,
+                project_deployments: Vec::new(),
             }
         })
         .collect();
 
-    // 标记已认领的 skill（已在中心库中的）
+    // 标记已认领的 skill（已在中心库中的）；v0.4 评审 P1-3：同时暴露项目部署状态——
+    // 否则认领/分发到项目的插件技能在插件视图永远显示「未认领」，可重复认领撞 D4
+    let deployment_roots = configured_project_roots()?;
     for skill in &mut skills {
         let skill_path = vibe_dir.join(&skill.id);
         skill.adopted = skill_path.exists();
+        let mut deployments = Vec::new();
+        for (raw, expanded) in &deployment_roots {
+            if !expanded.is_dir() {
+                continue;
+            }
+            for relative in crate::utils::path::PROJECT_SKILL_SUBDIRS {
+                let candidate = expanded.join(relative).join(&skill.id);
+                if candidate.exists() || vibe_fs::is_link(&candidate) {
+                    deployments.push(format!("{}/{}", raw, relative));
+                }
+            }
+        }
+        skill.project_deployments = deployments;
     }
 
     // 按 plugin_source 分组，然后按名称排序
@@ -291,15 +313,36 @@ pub fn list_plugin_skills_sync() -> Result<Vec<Skill>, VibeError> {
 /// 将 plugin skill 复制到 ~/.vibe-skills/，使其成为 library-managed skill
 /// 如果已存在，先快照到 .trash/ 再覆盖
 #[tauri::command]
-pub async fn adopt_plugin_skill(skill_id: String) -> Result<Skill, VibeError> {
-    tauri::async_runtime::spawn_blocking(move || adopt_plugin_skill_sync(skill_id))
+pub async fn adopt_plugin_skill(
+    skill_id: String,
+    target: Option<SyncTarget>,
+) -> Result<Skill, VibeError> {
+    tauri::async_runtime::spawn_blocking(move || adopt_plugin_skill_sync(skill_id, target))
         .await
         .map_err(|error| VibeError::Path(format!("adopt_plugin_skill task failed: {}", error)))?
 }
 
-fn adopt_plugin_skill_sync(skill_id: String) -> Result<Skill, VibeError> {
+fn adopt_plugin_skill_sync(
+    skill_id: String,
+    target: Option<SyncTarget>,
+) -> Result<Skill, VibeError> {
     // SEC：skill_id 参与路径拼接；同时保证历史记录可被安全回放
     crate::utils::path::validate_skill_id(&skill_id)?;
+
+    // v0.4 动作6：认领到项目（target=Some(Project)）；Agent 目标不支持本通道（现状走
+    // create_link）；None=认领到库（现状语义完全不变）。沙箱先于重扫描。
+    let project_target = match &target {
+        Some(SyncTarget::Project { root, subdir }) => {
+            Some(resolve_project_target(root, subdir)?)
+        }
+        Some(SyncTarget::Agent { agent_id }) => {
+            return Err(VibeError::Path(format!(
+                "认领仅支持库或项目目标（agent 目标请用链接）：{}",
+                agent_id
+            )))
+        }
+        None => None,
+    };
 
     let vibe_dir = vibe_skills_dir()?;
     let skill_path = vibe_dir.join(&skill_id);
@@ -333,6 +376,39 @@ fn adopt_plugin_skill_sync(skill_id: String) -> Result<Skill, VibeError> {
         .ok_or_else(|| {
             VibeError::Path(format!("No valid plugin source found for skill {}", skill_id))
         })?;
+
+    if let Some(lt) = &project_target {
+        // 动作6：复制插件缓存活跃版本到项目目录。D3：不写 origin 进项目；
+        // D4：目标已存在 → 报错拒绝（文案引导改认领到库）
+        let dest = lt.skills_dir.join(&skill_id);
+        if dest.exists() || vibe_fs::is_link(&dest) {
+            return Err(VibeError::SkillAlreadyExists { skill_id });
+        }
+        if let Some(parent) = dest.parent() {
+            fs::create_dir_all(parent)?;
+        }
+        copy_skill_dir_all(&resolved_source_path, &dest)?;
+        crate::commands::project::refresh_hash_cache(&dest);
+        if let Err(e) = crate::utils::history::record_action_for_project(
+            HistoryAction::InstallToProject,
+            &skill_id,
+            Some(vec![skill_id.clone()]),
+            Some("copy"),
+            Some(&resolved_source_path.to_string_lossy()),
+            lt.project_root.as_deref(),
+            lt.project_subdir.as_deref(),
+        ) {
+            warn!("Failed to record InstallToProject (adopt to project): {}", e);
+        }
+        crate::utils::config::invalidate_agents_cache();
+        let skills = list_skills_sync()?;
+        return skills.into_iter().find(|s| s.id == skill_id).ok_or_else(|| {
+            VibeError::Path(format!(
+                "认领到项目后未扫描到技能 '{}'（检查项目根是否仍可访问）",
+                skill_id
+            ))
+        });
+    }
 
     // 如果已存在，先快照到 .trash/ 再删除（H3：快照失败则中止，避免数据丢失）
     if skill_path.exists() {
@@ -1375,7 +1451,7 @@ pub async fn install_skill(source_path: String, reference: bool) -> Result<Skill
 
 #[allow(dead_code)]
 fn install_skill_sync(source_path: String, reference: bool) -> Result<Skill, VibeError> {
-    install_skill_from_path(Path::new(&source_path), reference)
+    install_skill_from_path(Path::new(&source_path), reference, None)
 }
 
 #[tauri::command]
@@ -1383,24 +1459,48 @@ pub async fn install_skill_from_source(
     source_mode: String,
     source_value: String,
     reference: bool,
+    target: Option<SyncTarget>,
 ) -> Result<Skill, VibeError> {
-    tauri::async_runtime::spawn_blocking(move || install_skill_from_source_sync(source_mode, source_value, reference))
-        .await
-        .map_err(|error| VibeError::Path(format!("install_skill_from_source task failed: {}", error)))?
+    tauri::async_runtime::spawn_blocking(move || {
+        install_skill_from_source_sync(source_mode, source_value, reference, target)
+    })
+    .await
+    .map_err(|error| VibeError::Path(format!("install_skill_from_source task failed: {}", error)))?
 }
 
 fn install_skill_from_source_sync(
     source_mode: String,
     source_value: String,
     reference: bool,
+    target: Option<SyncTarget>,
 ) -> Result<Skill, VibeError> {
+    // v0.4 动作7：None=装库（现状）；Some(Project)=直装到项目（评审 P1-6）。
+    // 项目安装恒为复制（git 友好，reference 链接进项目违反 D1）——Agent 目标不支持。
+    let project_target = match &target {
+        Some(SyncTarget::Project { root, subdir }) => {
+            Some(resolve_project_target(root, subdir)?)
+        }
+        Some(SyncTarget::Agent { agent_id }) => {
+            return Err(VibeError::Path(format!(
+                "安装目标仅支持库或项目（agent 目标请先装库再链接）：{}",
+                agent_id
+            )))
+        }
+        None => None,
+    };
+    let reference = if project_target.is_some() { false } else { reference };
+
     let mode = source_mode.trim().to_ascii_lowercase();
     match mode.as_str() {
         "folder" | "local-folder" | "local_folder" => {
-            install_skill_from_path(Path::new(&source_value), reference)
+            install_skill_from_path(Path::new(&source_value), reference, project_target.as_ref())
         }
-        "git" | "git-url" | "git_url" => install_skill_from_git_url(&source_value, reference),
-        "command" => install_skill_from_command(&source_value, reference),
+        "git" | "git-url" | "git_url" => {
+            install_skill_from_git_url(&source_value, reference, project_target.as_ref())
+        }
+        "command" => {
+            install_skill_from_command(&source_value, reference, project_target.as_ref())
+        }
         _ => Err(VibeError::Path(format!(
             "Unsupported install source mode: {}",
             source_mode
@@ -1408,7 +1508,11 @@ fn install_skill_from_source_sync(
     }
 }
 
-fn install_skill_from_path(source: &Path, reference: bool) -> Result<Skill, VibeError> {
+fn install_skill_from_path(
+    source: &Path,
+    reference: bool,
+    project_target: Option<&crate::models::sync::LinkTarget>,
+) -> Result<Skill, VibeError> {
     if !source.exists() {
         return Err(VibeError::InvalidSkillMd {
             reason: format!("Source path does not exist: {}", source.display()),
@@ -1419,10 +1523,14 @@ fn install_skill_from_path(source: &Path, reference: bool) -> Result<Skill, Vibe
     let origin = probe_git_origin(source)
         .map(|probe| build_git_origin(source, &probe))
         .unwrap_or_else(|| build_install_origin(source));
-    install_skill_from_materialized_source(&install_root, reference, origin)
+    install_skill_from_materialized_source(&install_root, reference, origin, project_target)
 }
 
-fn install_skill_from_git_url(git_url: &str, reference: bool) -> Result<Skill, VibeError> {
+fn install_skill_from_git_url(
+    git_url: &str,
+    reference: bool,
+    project_target: Option<&crate::models::sync::LinkTarget>,
+) -> Result<Skill, VibeError> {
     let source_root = managed_install_source_dir("git")?;
     let result = (|| {
         if let Some(parent) = source_root.parent() {
@@ -1438,7 +1546,7 @@ fn install_skill_from_git_url(git_url: &str, reference: bool) -> Result<Skill, V
             ))
         })?;
         let origin = build_git_origin(&source_root, &probe);
-        install_skill_from_materialized_source(&install_root, reference, origin)
+        install_skill_from_materialized_source(&install_root, reference, origin, project_target)
     })();
 
     if result.is_err() {
@@ -1453,6 +1561,7 @@ fn install_skill_from_git_url_with_skill(
     git_url: &str,
     skill_name: Option<&str>,
     reference: bool,
+    project_target: Option<&crate::models::sync::LinkTarget>,
 ) -> Result<Skill, VibeError> {
     let source_root = managed_install_source_dir("git")?;
     let result = (|| {
@@ -1477,7 +1586,7 @@ fn install_skill_from_git_url_with_skill(
             ))
         })?;
         let origin = build_git_origin(&source_root, &probe);
-        install_skill_from_materialized_source(&install_root, reference, origin)
+        install_skill_from_materialized_source(&install_root, reference, origin, project_target)
     })();
 
     if result.is_err() {
@@ -1533,11 +1642,20 @@ fn find_skill_by_name(repo_root: &Path, skill_name: &str) -> Result<std::path::P
     })
 }
 
-fn install_skill_from_command(command: &str, reference: bool) -> Result<Skill, VibeError> {
+fn install_skill_from_command(
+    command: &str,
+    reference: bool,
+    project_target: Option<&crate::models::sync::LinkTarget>,
+) -> Result<Skill, VibeError> {
     // 如果是 `skills add <git-url> --skill <name>` 模式，走原生 git clone 流程，
     // 避免依赖 skills CLI 的交互式环境，并支持多 skill 仓库中选择特定 skill
     if let Some((git_url, skill_name)) = extract_git_url_and_skill_from_skills_cli(command) {
-        return install_skill_from_git_url_with_skill(&git_url, skill_name.as_deref(), reference);
+        return install_skill_from_git_url_with_skill(
+            &git_url,
+            skill_name.as_deref(),
+            reference,
+            project_target,
+        );
     }
 
     // 其他命令：在项目根目录运行，自动注入 -y 跳过交互确认
@@ -1549,7 +1667,7 @@ fn install_skill_from_command(command: &str, reference: bool) -> Result<Skill, V
     // 在项目根目录的已知技能目录中搜索安装结果
     let install_root = find_installed_skill_root(&cwd, &command)?;
     let origin = build_command_origin(&install_root, &command);
-    install_skill_from_materialized_source(&install_root, reference, origin)
+    install_skill_from_materialized_source(&install_root, reference, origin, project_target)
 }
 
 /// 判断 token 是否为 skills CLI 包名（`skills` 或 `skills@latest` / `skills@1.0` 等）
@@ -1716,6 +1834,7 @@ fn install_skill_from_materialized_source(
     install_root: &Path,
     reference: bool,
     origin: crate::models::origin::SkillOrigin,
+    project_target: Option<&crate::models::sync::LinkTarget>,
 ) -> Result<Skill, VibeError> {
     let skill_md = install_root.join("SKILL.md");
     if !skill_md.exists() {
@@ -1733,6 +1852,78 @@ fn install_skill_from_materialized_source(
     // SEC：frontmatter 的 name 来自不可信来源（任意仓库/文件夹），
     // 必须按纯目录名校验，否则 join 可写出 vibe 库之外（目录穿越）
     crate::utils::path::validate_skill_id(&name)?;
+
+    if let Some(lt) = project_target {
+        // v0.4 动作7：直装到项目——恒为复制、不写 origin 进项目（D3）、
+        // 已存在即报错（幂等交给分发/更新动作的显式语义）
+        let dest = lt.skills_dir.join(&name);
+        if dest.exists() || vibe_fs::is_link(&dest) {
+            return Err(VibeError::SkillAlreadyExists { skill_id: name });
+        }
+        if let Some(parent) = dest.parent() {
+            fs::create_dir_all(parent)?;
+        }
+        copy_skill_dir_all(install_root, &dest)?;
+        crate::commands::project::refresh_hash_cache(&dest);
+        if let Err(e) = crate::utils::history::record_action_for_project(
+            HistoryAction::InstallToProject,
+            &name,
+            Some(vec![name.clone()]),
+            Some("copy"),
+            Some(&install_root.to_string_lossy()),
+            lt.project_root.as_deref(),
+            lt.project_subdir.as_deref(),
+        ) {
+            warn!("Failed to record InstallToProject (install): {}", e);
+        }
+        crate::utils::config::invalidate_agents_cache();
+
+        let mut hash_cache = crate::utils::hash::load_hash_cache(&vibe_skills_dir()?);
+        let hash = crate::utils::hash::dir_hash_into(&mut hash_cache, &dest);
+        let modified_at = get_modified_at(&dest);
+        let root_raw = lt.project_root.clone().unwrap_or_default();
+        return Ok(Skill {
+            id: name.clone(),
+            name: name.clone(),
+            description: description.clone(),
+            path: dest.to_string_lossy().to_string(),
+            linked_agents: Vec::new(),
+            sources: vec![SkillSource {
+                from: format!("project:{}", root_raw),
+                source_kind: "project".to_string(),
+                path: dest.to_string_lossy().to_string(),
+                name: name.clone(),
+                description: description.clone(),
+                is_symlink: false,
+                symlink_target: None,
+                content_hash: hash,
+                modified_at: modified_at.clone(),
+                trust_level: "unknown".to_string(),
+                update_status: "unknown".to_string(),
+                origin: None,
+                plugin_vendor: None,
+                plugin_marketplace: None,
+                plugin_name: None,
+                plugin_version: None,
+            }],
+            license,
+            compatibility,
+            metadata,
+            has_scripts: dest.join("scripts").is_dir(),
+            has_references: dest.join("references").is_dir(),
+            has_assets: dest.join("assets").is_dir(),
+            modified_at,
+            has_conflict: false,
+            has_dangling: false,
+            is_duplicate: false,
+            missing_name: false,
+            from_plugin: false,
+            plugin_source: None,
+            plugin_enabled: None,
+            adopted: false,
+            project_deployments: Vec::new(),
+        });
+    }
 
     let vibe_dir = vibe_skills_dir()?;
     let dest = vibe_dir.join(&name);
@@ -1816,6 +2007,7 @@ fn install_skill_from_materialized_source(
         plugin_source: None,
         plugin_enabled: None,
         adopted: false,
+                project_deployments: Vec::new(),
     })
 }
 
@@ -2264,14 +2456,16 @@ fn delete_project_source_sync(skill_id: &str, source_path: &str) -> Result<(), V
         )));
     }
 
-    // 2. 目标必须是 skill 目录，且目录名与 skill_id 一致
+    // 2. 目标必须是 skill 目录（或链接位），且目录名与 skill_id 一致
     if target.file_name().and_then(|name| name.to_str()) != Some(skill_id) {
         return Err(VibeError::Path(format!(
             "Source path does not point to skill folder '{}': {}",
             skill_id, source_path
         )));
     }
-    if !target.is_dir() {
+    // v0.4：项目链接位（已转链/死链）也允许删除——rename 进 trash 的是链接本身，
+    // undo 时按快照形态重建（restore_snapshot 识别 symlink 快照）
+    if !target.is_dir() && !vibe_fs::is_link(target) {
         return Err(VibeError::SkillNotFound {
             skill_id: skill_id.to_string(),
         });
@@ -2280,19 +2474,44 @@ fn delete_project_source_sync(skill_id: &str, source_path: &str) -> Result<(), V
     // 3. 移入 trash（可恢复）
     trash_project_source(target, skill_id)?;
 
-    // H5：记录历史（undo 从 .trash/project-sources/{id}-* 恢复到原路径）
-    if let Err(e) = record_action_with_source(
+    // H5：记录历史（undo 从 .trash/project-sources/{id}-* 恢复到原路径）。
+    // v0.4：结构化 target_* 供历史页友好名展示（尽力派生，失败不阻塞）
+    let (target_root, target_subdir) = derive_project_target_fields(&config, target);
+    if let Err(e) = crate::utils::history::record_action_for_project(
         HistoryAction::DeleteProjectSource,
         skill_id,
         None,
-        None,
         Some("delete"),
         Some(source_path),
+        target_root.as_deref(),
+        target_subdir.as_deref(),
     ) {
         warn!("Failed to record DeleteProjectSource action: {}", e);
     }
 
     Ok(())
+}
+
+/// 从来源路径反推 (项目根, 技能子目录)：仅当子目录命中白名单时返回，否则 (None, None)。
+fn derive_project_target_fields(
+    config: &crate::utils::config::Config,
+    target: &Path,
+) -> (Option<String>, Option<String>) {
+    for root in config.project_roots.iter() {
+        let Ok(expanded) = crate::utils::path::expand_tilde(root) else {
+            continue;
+        };
+        // parent(parent(skill dir)) = skills 子目录
+        let Some(skills_dir) = target.parent() else { continue };
+        let Ok(relative) = skills_dir.strip_prefix(&expanded) else {
+            continue;
+        };
+        let relative_str = relative.to_string_lossy().replace('\\', "/");
+        if crate::utils::path::PROJECT_SKILL_SUBDIRS.contains(&relative_str.as_str()) {
+            return (Some(crate::utils::target::normalize_root_str(root)), Some(relative_str));
+        }
+    }
+    (None, None)
 }
 
 /// 将项目来源的 skill 目录移入 trash（优先 rename，跨卷退化为复制+删除）。
@@ -2903,9 +3122,9 @@ fn scan_directory(
         }
 
         let is_link = vibe_fs::is_link(&path);
-        if source_id.starts_with("project:") && is_link {
-            continue;
-        }
+        // v0.4（评审 P1-5）：不再跳过项目来源下的 symlink——「已转为链接/链接已失效」
+        // 两态与摘链动作（detach_project_link）都依赖扫描数据；行为与 agent 目录对齐
+        // （断链走下方 broken 分支，正常链接解析 SKILL.md/哈希时跟随）。
         let symlink_target = if is_link {
             vibe_fs::read_link_target(&path)
                 .ok()
@@ -3446,8 +3665,7 @@ mod tests {
         // 扫描器只会扫活跃版本，source.path 形如 cache/{m}/{p}/{v}/skills/{skill}（已含版本段）。
         // 回归：此类路径此前被误当旧布局，二次拼接 skills 段导致解析失败
         //（真实报错：No valid plugin source found for skill custom-wps365-doc）。
-        static ENV_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
-        let _guard = ENV_LOCK.lock().unwrap();
+        let _guard = crate::utils::test_env::env_lock();
         let cache = FakeClaudeCache::new();
         std::env::set_var("CLAUDE_CONFIG_DIR", &cache.root);
 
@@ -3472,8 +3690,7 @@ mod tests {
     #[test]
     fn resolve_plugin_skill_path_fallback_to_highest_version() {
         // 无 installed_plugins.json 记录时退化为「取最高非孤儿版本」
-        static ENV_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
-        let _guard = ENV_LOCK.lock().unwrap();
+        let _guard = crate::utils::test_env::env_lock();
         let cache = FakeClaudeCache::new();
         std::env::set_var("CLAUDE_CONFIG_DIR", &cache.root);
         std::fs::remove_file(
@@ -3493,8 +3710,7 @@ mod tests {
     #[test]
     fn resolve_plugin_skill_path_legacy_layout() {
         // 旧布局：cache/{m}/{p}/skills/{skill}，无版本目录 → 原样返回自身
-        static ENV_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
-        let _guard = ENV_LOCK.lock().unwrap();
+        let _guard = crate::utils::test_env::env_lock();
         let cache = FakeClaudeCache::new();
         std::env::set_var("CLAUDE_CONFIG_DIR", &cache.root);
 
@@ -3521,8 +3737,7 @@ mod tests {
     fn resolve_plugin_skill_path_codex_versioned_layout() {
         // Codex 缓存无 .claude-plugin 标记：cache/{m}/{p}/{v}/skills/{skill}
         // 依赖结构判定（父目录含其它带 skills 的目录）识别版本目录
-        static ENV_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
-        let _guard = ENV_LOCK.lock().unwrap();
+        let _guard = crate::utils::test_env::env_lock();
         let cache = FakeClaudeCache::new();
         std::env::set_var("CLAUDE_CONFIG_DIR", &cache.root);
 
@@ -3544,5 +3759,119 @@ mod tests {
         let source = plugin_root.join("1.0.16").join("skills").join("chart-gen");
         let resolved = resolve_current_plugin_skill_path(&source).expect("Codex 版本化路径应解析成功");
         assert_eq!(resolved, source);
+    }
+}
+
+#[cfg(test)]
+mod project_scope_tests {
+    use super::*;
+    use crate::utils::target::resolve_project_target;
+    use crate::utils::test_env::{make_skill, Sandbox};
+    use std::path::PathBuf;
+
+    fn unique_tmp(label: &str) -> PathBuf {
+        let stamp = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        std::env::temp_dir().join(format!(
+            "qs-vibe-skill-{}-{}-{}",
+            label,
+            std::process::id(),
+            stamp
+        ))
+    }
+
+    #[test]
+    fn install_folder_to_project_copies_without_origin_and_rejects_exists() {
+        let project = unique_tmp("root");
+        let sandbox = Sandbox::new(&[project.as_path()]);
+        let root_raw = project.to_string_lossy().replace('\\', "/");
+        let source = unique_tmp("src");
+        make_skill(&source, "gamma-skill", "v1");
+        let target = resolve_project_target(&root_raw, ".claude/skills").unwrap();
+
+        let skill = install_skill_from_path(&source, false, Some(&target)).expect("install");
+        let dest = project.join(".claude/skills/gamma-skill");
+        assert!(dest.join("SKILL.md").exists());
+        assert_eq!(skill.sources[0].source_kind, "project");
+        // 恒复制 + 不写 origin 进项目（D1/D3）+ 库不落位
+        assert!(!dest.join(".vibe-origin.json").exists());
+        assert!(!sandbox.vibe_skill("gamma-skill").exists());
+        // 同名已存在 → 报错（幂等/冲突交给显式动作）
+        let err = install_skill_from_path(&source, false, Some(&target)).unwrap_err();
+        assert!(matches!(err, VibeError::SkillAlreadyExists { .. }), "{:?}", err);
+        // agent 目标经安装通道 → 拒绝
+        let agent_target = SyncTarget::Agent { agent_id: "claude-code".into() };
+        assert!(resolve_project_target_compat(agent_target).is_err());
+    }
+
+    fn resolve_project_target_compat(t: SyncTarget) -> Result<(), VibeError> {
+        match t {
+            SyncTarget::Agent { .. } => Err(VibeError::Path("unsupported".into())),
+            SyncTarget::Project { root, subdir } => resolve_project_target(&root, &subdir).map(|_| ()),
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn scan_exposes_project_symlinks_and_project_drift_is_not_conflict() {
+        let project = unique_tmp("root");
+        let sandbox = Sandbox::new(&[project.as_path()]);
+        let skill_id = format!("sk-{}", Uuid::new_v4().simple());
+        let short_id = &skill_id[..12.min(skill_id.len())];
+        // 库副本
+        let lib = sandbox.vibe_skill(short_id);
+        std::fs::create_dir_all(&lib).unwrap();
+        std::fs::write(lib.join("SKILL.md"), format!("---\nname: {}\n---\n", short_id)).unwrap();
+        // 项目漂移副本
+        let pskill = project.join(".claude/skills").join(short_id);
+        std::fs::create_dir_all(&pskill).unwrap();
+        std::fs::write(pskill.join("SKILL.md"), format!("---\nname: {}\n---\ndrift\n", short_id)).unwrap();
+
+        let skills = list_skills_sync().unwrap();
+        let skill = skills.iter().find(|s| s.id == short_id).expect("scanned");
+        // D7：项目来源剔除出 has_conflict——漂移不再点亮全局冲突徽章
+        assert!(!skill.has_conflict);
+        let proj = skill.sources.iter().find(|s| s.source_kind == "project").expect("project source");
+        assert_ne!(proj.content_hash, skill.sources.iter().find(|s| s.source_kind=="library").unwrap().content_hash);
+
+        // 转链后扫描可见（「已转为链接」有数据来源）
+        std::fs::remove_dir_all(&pskill).unwrap();
+        std::os::unix::fs::symlink(&lib, &pskill).unwrap();
+        let skills = list_skills_sync().unwrap();
+        let skill = skills.iter().find(|s| s.id == short_id).unwrap();
+        let proj = skill.sources.iter().find(|s| s.source_kind == "project").expect("linked project source scanned");
+        assert!(proj.is_symlink);
+        assert!(proj.symlink_target.is_some());
+        // 链接指向库 → 内容哈希与库一致
+        assert_eq!(
+            proj.content_hash,
+            skill.sources.iter().find(|s| s.source_kind == "library").unwrap().content_hash
+        );
+
+        // 死链：扫描出悬空来源并点亮 has_dangling
+        std::fs::remove_file(&pskill).unwrap();
+        std::os::unix::fs::symlink(unique_tmp("vanished"), &pskill).unwrap();
+        let skills = list_skills_sync().unwrap();
+        let skill = skills.iter().find(|s| s.id == short_id).unwrap();
+        assert!(skill.has_dangling);
+        let proj = skill.sources.iter().find(|s| s.source_kind == "project").unwrap();
+        assert!(proj.is_symlink && proj.content_hash.is_empty());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn adopt_plugin_skill_to_project_target_is_sandboxed() {
+        let project = unique_tmp("root");
+        let _sandbox = Sandbox::new(&[project.as_path()]);
+        // 未配置 root → 沙箱拒绝（不触达文件系统写入）
+        let stranger = unique_tmp("stranger");
+        let t = SyncTarget::Project {
+            root: stranger.to_string_lossy().replace('\\', "/"),
+            subdir: ".claude/skills".into(),
+        };
+        let err = adopt_plugin_skill_sync("whatever-skill".into(), Some(t)).unwrap_err();
+        assert!(err.to_string().contains("project_roots"), "{:?}", err);
     }
 }

@@ -166,6 +166,13 @@ pub fn run() {
             commands::sync::relink,
             commands::sync::replace_with_library,
             commands::sync::batch_skill_action,
+            // v0.4：项目作用域（Project Scope Skills）
+            commands::project::list_project_targets,
+            commands::project::sync_library_to_project,
+            commands::project::adopt_project_skill_to_library,
+            commands::project::detach_project_link,
+            commands::project::batch_project_link_action,
+            commands::project::remove_project_copy,
             commands::agents::list_agents,
             commands::agents::add_custom_agent_with_options,
             commands::agents::update_agent,
@@ -177,6 +184,7 @@ pub fn run() {
             commands::config::get_config,
             commands::config::suggest_project_roots,
             commands::config::update_config,
+            commands::config::set_project_subdir_default,
             commands::config::set_vibe_skills_path,
             update_tray_menu,
         ])
