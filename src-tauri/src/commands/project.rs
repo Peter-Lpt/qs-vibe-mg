@@ -203,8 +203,8 @@ pub(crate) fn sync_library_to_project_sync(
 
 fn normalize_deploy_mode(mode: Option<&str>, configured: &str) -> String {
     match mode {
-        Some(m) if m == "symlink" => "symlink".to_string(),
-        Some(m) if m == "copy" => "copy".to_string(),
+        Some("symlink") => "symlink".to_string(),
+        Some("copy") => "copy".to_string(),
         _ => {
             if configured == "symlink" {
                 "symlink".to_string()

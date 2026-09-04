@@ -192,10 +192,10 @@ pub fn dir_hash_into(cache: &mut HashCache, dir: &Path) -> String {
 }
 
 /// ⚠ 本忽略列表是 v0.4「项目 copy-first 模型」的地基，改动会静默破坏：
-/// - D2/D3：并入库默认保留项目文件、项目目录内不写 `.vibe-origin.json`（溯源只留库内）——
-///   「库内有 origin 文件、项目副本没有」两侧哈希必须相等，copy-first 幂等
-///   （sync_library_to_project 的「副本一致 → no-op」）与漂移检测才成立；
-/// - `.git` 忽略同理保证项目副本带 git 元数据时仍可判等。
+/// D2/D3——并入库默认保留项目文件、项目目录内不写 `.vibe-origin.json`
+/// （溯源只留库内）：「库内有 origin 文件、项目副本没有」两侧哈希必须相等，
+/// copy-first 幂等（sync_library_to_project 的「副本一致 → no-op」）与漂移
+/// 检测才成立；`.git` 忽略同理保证项目副本带 git 元数据时仍可判等。
 /// 新增任何 vibe 状态文件都必须同步加入本列表 + `copy_skill_dir_all` 的跳过列表。
 fn is_hash_ignored_name(name: &str) -> bool {
     matches!(

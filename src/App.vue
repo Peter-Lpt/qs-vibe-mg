@@ -234,7 +234,7 @@ onUnmounted(() => {
       <!-- v0.4（D8）：项目上下文 = 项目工作区（列表隔离 + 隐式目标）；
            智能视图在侧边栏点击时已回落全局，这里只需判 scope -->
       <ProjectWorkspace
-        v-if="appStore.isProjectScope && appStore.activeView !== 'history' && appStore.activeView !== 'settings'"
+        v-if="appStore.isProjectScope && appStore.activeView !== 'history' && appStore.activeView !== 'settings' && appStore.activeView !== 'plugins'"
         :key="'project-workspace'"
         @back-to-global="appStore.setScopeContext('global')"
       />
