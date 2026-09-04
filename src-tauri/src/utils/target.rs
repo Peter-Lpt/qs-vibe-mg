@@ -2,21 +2,29 @@
 //!
 //! 「同步目标」是应用层概念：用户作用域 = agent.skills_dir（现状语义不变）；
 //! 项目作用域 = root.join(subdir)，root 必须精确命中 config.project_roots、
-//! subdir 必须在 PROJECT_SKILL_SUBDIRS 白名单内。项目目标**不注册进 agents 体系**
-//! （方案 B，见 docs/v0.4 设计文档 §4.2）——本模块是唯一的定位/守卫入口。
+//! subdir 必须在**沙箱校验集**（启用派生 ∪ 全部 agent 声明 ∪ 通用 "skills" ∪
+//! 遗留清单，见 `utils::config::project_skill_subdir_sandbox`）白名单内。
+//! 项目目标**不注册进 agents 体系**（方案 B，见 docs/v0.4 设计文档 §4.2）——
+//! 本模块是唯一的定位/守卫入口。
 
 use std::path::{Path, PathBuf};
 
 use crate::errors::VibeError;
 use crate::models::sync::{LinkTarget, Scope, SyncTarget};
-use crate::utils::config::{load_agents, load_config};
+use crate::utils::config::{
+    load_agents, load_config, project_skill_subdir_sandbox, Config,
+};
 use crate::utils::fs as vibe_fs;
-use crate::utils::path::{expand_tilde, PROJECT_SKILL_SUBDIRS};
+use crate::utils::path::expand_tilde;
 
 /// 配置中的项目根：(配置原样字符串, 展开后绝对路径)。
 /// 比对统一走 `normalize_root_str`（trim + `\`→`/`）+ `expand_tilde`。
 pub fn configured_project_roots() -> Result<Vec<(String, PathBuf)>, VibeError> {
-    let config = load_config()?;
+    Ok(configured_project_roots_from(&load_config()?))
+}
+
+/// `configured_project_roots` 的免重复 load_config 变体（调用方已持有 config 时用）。
+pub fn configured_project_roots_from(config: &Config) -> Vec<(String, PathBuf)> {
     let mut out = Vec::new();
     for raw in &config.project_roots {
         let normalized = normalize_root_str(raw);
@@ -30,7 +38,7 @@ pub fn configured_project_roots() -> Result<Vec<(String, PathBuf)>, VibeError> {
             }
         }
     }
-    Ok(out)
+    out
 }
 
 /// 项目根字符串归一：trim + 反斜杠转正斜杠（与 `normalize_project_roots` 同规则，
@@ -59,18 +67,22 @@ fn root_paths_eq(a: &str, b: &str) -> bool {
 }
 
 /// 项目沙箱核心：root ∈ 配置的 project_roots（normalize+expand 后精确匹配）、
-/// subdir ∈ PROJECT_SKILL_SUBDIRS。返回的 LinkTarget 供所有项目动作复用。
+/// subdir ∈ 沙箱校验集（启用派生 ∪ 全部 agent 声明 ∪ 通用 "skills" ∪ 遗留清单——
+/// 校验取「宽进」语义，保证存量历史条目（含 `.github/skills`）undo 不破坏）。
+/// 返回的 LinkTarget 供所有项目动作复用。
 ///
 /// 注意：不要求 root 当前挂载/存在——历史回放时项目根可能临时不可达；
 /// 真正需要目录存在的写入路径各自再检查。
 pub fn resolve_project_target(root: &str, subdir: &str) -> Result<LinkTarget, VibeError> {
-    if !PROJECT_SKILL_SUBDIRS.contains(&subdir) {
+    let config = load_config()?;
+    let sandbox = project_skill_subdir_sandbox(&config);
+    if !sandbox.iter().any(|s| s == subdir) {
         return Err(VibeError::Path(format!(
             "非法的项目技能子目录（仅允许 {:?}）：{}",
-            PROJECT_SKILL_SUBDIRS, subdir
+            sandbox, subdir
         )));
     }
-    let roots = configured_project_roots()?;
+    let roots = configured_project_roots_from(&config);
     let matched = roots
         .iter()
         .find(|(raw, _)| root_paths_eq(raw, root))
@@ -159,8 +171,11 @@ pub fn parse_legacy_project_agent_id(agent_id: &str) -> Option<String> {
 
 /// 遗留 `project:{root}` 目标：root 同样必须命中配置；subdir 无法从 from 载体得知
 /// （from 不含 subdir），按「source_path 相对根的父目录」或「唯一致命探测」解析。
+/// 探测用沙箱校验集（含遗留 `.github/skills`）——扫描已不产遗留目录，但历史手工项
+/// 与存量条目必须仍可定位（数据安全）。
 pub fn resolve_legacy_project_target(root: &str, skill_id: &str) -> Result<LinkTarget, VibeError> {
-    let roots = configured_project_roots()?;
+    let config = load_config()?;
+    let roots = configured_project_roots_from(&config);
     let expanded = roots
         .iter()
         .find(|(raw, _)| root_paths_eq(raw, root))
@@ -171,9 +186,9 @@ pub fn resolve_legacy_project_target(root: &str, skill_id: &str) -> Result<LinkT
                 normalize_root_str(root)
             ))
         })?;
-    let mut found: Option<&str> = None;
-    for relative in PROJECT_SKILL_SUBDIRS {
-        let candidate = expanded.join(relative).join(skill_id);
+    let mut found: Option<String> = None;
+    for relative in project_skill_subdir_sandbox(&config) {
+        let candidate = expanded.join(&relative).join(skill_id);
         if candidate.exists() || vibe_fs::is_link(&candidate) {
             found = Some(relative);
             break;
@@ -183,11 +198,11 @@ pub fn resolve_legacy_project_target(root: &str, skill_id: &str) -> Result<LinkT
         skill_id: skill_id.to_string(),
     })?;
     Ok(LinkTarget {
-        skills_dir: expanded.join(subdir),
+        skills_dir: expanded.join(&subdir),
         id: format!("project:{}/{}", normalize_root_str(root), subdir),
         scope: Scope::Project,
         project_root: Some(normalize_root_str(root)),
-        project_subdir: Some(subdir.to_string()),
+        project_subdir: Some(subdir),
     })
 }
 

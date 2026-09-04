@@ -589,6 +589,8 @@
     "project_deploy_mode_no_junction": "Symlink is the advanced option: project deploys never fall back to a Junction (even less Git-portable); missing symlink permission on Windows fails with an error.",
     "project_subdir_unset": "Not set",
     "project_subdir_unset_hint": "When unset, deploying to this project asks you to pick a subdir once and remembers it.",
+    "project_subdir_current_suffix": "{sub} (current)",
+    "project_subdir_loading": "Loading subdir candidates…",
     "project_scope_fallback": "That project root was removed from the list; the scope fell back to global."
   },
   "projects": {

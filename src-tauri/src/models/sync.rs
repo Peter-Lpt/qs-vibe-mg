@@ -40,7 +40,7 @@ pub struct LinkTarget {
     pub scope: Scope,
     /// 项目目标：配置原样 root 字符串（历史记录 target_root 字段直接取用）
     pub project_root: Option<String>,
-    /// 项目目标：PROJECT_SKILL_SUBDIRS 之一（历史记录 target_subdir 字段）
+    /// 项目目标：沙箱校验集之一（启用派生 ∪ 全部 agent 声明 ∪ 通用 ∪ 遗留；历史记录 target_subdir 字段）
     pub project_subdir: Option<String>,
 }
 
@@ -67,7 +67,7 @@ impl LinkTarget {
 pub enum SyncTarget {
     /// 用户作用域（现状语义：agent_id → agent.skills_dir）
     Agent { agent_id: String },
-    /// 项目作用域（v0.4 新增）：root ∈ config.project_roots、subdir ∈ PROJECT_SKILL_SUBDIRS
+    /// 项目作用域（v0.4 新增）：root ∈ config.project_roots、subdir ∈ 沙箱校验集（宽进，兼容遗留）
     Project { root: String, subdir: String },
 }
 
@@ -79,13 +79,14 @@ pub struct ProjectTargetRef {
     pub subdir: String,
 }
 
-/// `list_project_targets` 的行载体：由 config.project_roots × PROJECT_SKILL_SUBDIRS
-/// 只读派生，不进配置、不进 agents 列表。
+/// `list_project_targets` 的行载体：由 config.project_roots × 启用派生集
+/// （enabled agent 的 project_subdir ∪ 通用 "skills"）只读派生，
+/// 不进配置、不进 agents 列表。
 #[derive(Debug, Clone, Serialize)]
 pub struct ProjectTarget {
     /// 与 config.project_roots 同源（normalize 后字符串，可能含 `~`）
     pub root: String,
-    /// PROJECT_SKILL_SUBDIRS 之一
+    /// 启用派生集之一
     pub subdir: String,
     /// 展开后的绝对路径
     pub path: String,

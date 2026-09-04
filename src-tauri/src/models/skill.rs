@@ -63,10 +63,20 @@ pub struct Skill {
     #[serde(default)]
     pub adopted: bool,
     /// v0.4（评审 P1-3）：已部署到哪些项目位置（仅 plugin skills 视图填充）。
-    /// 元素格式 `{root}/{subdir}`（root 为配置原样 normalize 字符串）。
+    /// 结构化 root/subdir 分离（v0.4 重构：不再是 `"root/subdir"` 拼接字符串——
+    /// subdir 本身含 `/`，拼接串无法可靠反解；且分发/摘链命令参数本就是 root+subdir 两字段）。
     /// 缺这个字段，项目认领的插件技能在插件视图永远显示「未认领」。
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub project_deployments: Vec<String>,
+    pub project_deployments: Vec<ProjectDeployment>,
+}
+
+/// `Skill.project_deployments` 元素：一条项目部署（root 为配置原样 normalize 字符串，
+/// subdir 为启用派生集之一）。序列化字段 snake_case（root、subdir），供前端
+/// 直接作为 batch_project_link_action / detach / remove 的 targets 参数。
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ProjectDeployment {
+    pub root: String,
+    pub subdir: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

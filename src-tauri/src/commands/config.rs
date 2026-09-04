@@ -120,7 +120,9 @@ fn set_project_subdir_default_sync(
     let normalized = crate::utils::target::normalize_root_str(&root);
     match subdir {
         Some(s) => {
-            if !crate::utils::path::PROJECT_SKILL_SUBDIRS.contains(&s.as_str()) {
+            // 沙箱校验集（启用派生 ∪ 全部 agent 声明 ∪ 通用 ∪ 遗留）：
+            // 允许遗留值作为默认，避免用户已有配置在 agent 禁用/下架后报错。
+            if !crate::utils::config::project_skill_subdir_sandbox(&config).contains(&s) {
                 return Err(VibeError::Path(format!("非法的项目技能子目录：{}", s)));
             }
             config.project_subdir_defaults.insert(normalized, s);

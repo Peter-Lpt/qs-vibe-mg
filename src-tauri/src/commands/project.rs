@@ -3,7 +3,8 @@
 //! 安全红线（全部命令统一执行）：
 //! 1. `validate_skill_id` 先行——skill_id 参与路径拼接；
 //! 2. `resolve_project_target` 沙箱——root ∈ config.project_roots（normalize+expand
-//!    精确匹配）、subdir ∈ PROJECT_SKILL_SUBDIRS、目标必在根内；
+//!    精确匹配）、subdir ∈ 派生集（启用 agent 的项目目录 ∪ 通用 skills；校验集另含
+//!    全部 agent 声明与遗留清单，见 utils::config::project_skill_subdir_sandbox）、目标必在根内；
 //! 3. 覆盖必须显式 force 且先快照成功；库位为链接（reference 安装）时拒绝 force
 //!    覆盖（清空 `clear_skill_dir_contents` 会穿透链接毁掉被引用源仓库，评审 P1-7）；
 //! 4. 项目目录内不写任何 vibe 状态文件（D3）——复制一律走 `copy_skill_dir_all`
@@ -19,16 +20,19 @@ use crate::errors::VibeError;
 use crate::models::history::HistoryAction;
 use crate::models::skill::Skill;
 use crate::models::sync::{OpReport, ProjectTarget, ProjectTargetRef, SyncResult};
-use crate::utils::config::load_config;
+use crate::utils::config::{enabled_project_skill_subdirs, load_config};
 use crate::utils::fs as vibe_fs;
 use crate::utils::history::{
     record_action_for_project, record_action_with_source, snapshot_into_trash,
 };
-use crate::utils::path::{validate_skill_id, vibe_skills_dir, PROJECT_SKILL_SUBDIRS};
-use crate::utils::target::{configured_project_roots, resolve_project_target};
+use crate::utils::path::{validate_skill_id, vibe_skills_dir};
+use crate::utils::target::{configured_project_roots_from, resolve_project_target};
 
 /// 列出项目同步目标（只读派生，不进配置、不进 agents 列表）。
-/// 默认仅返回已存在的目标；`include_missing=true` 供分发对话框展示「将创建」项。
+/// 目标集 = config.project_roots × **启用派生集**（enabled agent 的项目目录 ∪
+/// 通用 "skills"）——装了哪个 agent 就适配哪个目录；遗留 `.github/skills` 等
+/// 不再暴露为可分发目标。默认仅返回已存在的目标；`include_missing=true`
+/// 供分发对话框展示「将创建」项。
 #[tauri::command]
 pub async fn list_project_targets(include_missing: bool) -> Result<Vec<ProjectTarget>, VibeError> {
     tauri::async_runtime::spawn_blocking(move || list_project_targets_sync(include_missing))
@@ -39,10 +43,12 @@ pub async fn list_project_targets(include_missing: bool) -> Result<Vec<ProjectTa
 }
 
 fn list_project_targets_sync(include_missing: bool) -> Result<Vec<ProjectTarget>, VibeError> {
-    let roots = configured_project_roots()?;
+    let config = load_config()?;
+    let roots = configured_project_roots_from(&config);
+    let subdirs = enabled_project_skill_subdirs(&config);
     let mut out = Vec::new();
     for (raw, expanded) in &roots {
-        for relative in PROJECT_SKILL_SUBDIRS {
+        for relative in &subdirs {
             let skills_dir = expanded.join(relative);
             let exists = skills_dir.is_dir();
             let skill_count = count_skill_dirs(&skills_dir);
@@ -51,7 +57,7 @@ fn list_project_targets_sync(include_missing: bool) -> Result<Vec<ProjectTarget>
             }
             out.push(ProjectTarget {
                 root: raw.clone(),
-                subdir: relative.to_string(),
+                subdir: relative.clone(),
                 path: skills_dir.to_string_lossy().replace('\\', "/"),
                 exists,
                 skill_count,
@@ -1044,9 +1050,37 @@ mod tests {
         assert_eq!(existing[0].skill_count, 1);
         assert_eq!(existing[0].subdir, ".claude/skills");
 
+        // 目标数随启用派生集动态变化（未来加 agent 不漂移）
         let all = list_project_targets_sync(true).unwrap();
-        assert_eq!(all.len(), PROJECT_SKILL_SUBDIRS.len());
+        assert_eq!(
+            all.len(),
+            enabled_project_skill_subdirs(&load_config().unwrap()).len()
+        );
         assert!(all.iter().filter(|t| !t.exists).count() > 0);
+    }
+
+    #[test]
+    fn legacy_github_subdir_not_exposed_as_target_but_sandbox_accepts() {
+        // v0.4 重构：`.github/skills` 不再主动扫描/暴露为分发目标（启用派生集无此项，
+        // 内置清单也无 Copilot agent），但沙箱校验放行——存量历史条目 undo 不破坏。
+        let project = unique_tmp("github-legacy");
+        let _sandbox = Sandbox::new(&[project.as_path()]);
+        make_skill(&project.join(".github/skills"), "x", "1");
+
+        for include_missing in [false, true] {
+            let listed = list_project_targets_sync(include_missing).unwrap();
+            assert!(
+                listed.iter().all(|t| t.subdir != ".github/skills"),
+                "遗留 .github/skills 不应暴露为可分发目标：{:?}",
+                listed.iter().map(|t| &t.subdir).collect::<Vec<_>>()
+            );
+        }
+
+        let raw = project.to_string_lossy().replace('\\', "/");
+        assert!(
+            resolve_project_target(&raw, ".github/skills").is_ok(),
+            "沙箱必须放行遗留 subdir"
+        );
     }
 
     #[test]

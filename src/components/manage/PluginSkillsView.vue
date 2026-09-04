@@ -55,19 +55,12 @@ function isAdopted(skill: Skill): boolean {
 }
 
 // ── v0.4 M3：项目部署状态 + 认领到项目（§7.2 / 评审 P1-3） ─────
+// v0.4 重构：project_deployments 已是结构化 {root,subdir}，前端不再维护
+// PROJECT_SKILL_SUBDIRS 镜像清单，也没有 `${root}/${subdir}` 字符串反解。
 const scopeRoot = computed(() => appStore.scopeRoot);
 const scopeRootName = computed(() =>
   scopeRoot.value ? rootDisplayName(scopeRoot.value) : ""
 );
-
-/** 后端 PROJECT_SKILL_SUBDIRS 的前端镜像（解析 project_deployments 元素依赖，改动需同步） */
-const PROJECT_SKILL_SUBDIRS = [
-  ".claude/skills",
-  ".agents/skills",
-  ".codex/skills",
-  ".github/skills",
-  "skills",
-];
 
 function deploymentCount(skill: Skill): number {
   return skill.project_deployments?.length ?? 0;
@@ -84,25 +77,10 @@ function rootDisplayName(root: string): string {
   return parts[parts.length - 1] || root;
 }
 
-/** 拆解 project_deployments 元素 `${root}/${subdir}`（subdir 自身含 /，按已知白名单后缀匹配） */
-function splitDeployment(dep: string): { root: string; subdir: string } {
-  const norm = normalizeProjectPath(dep);
-  for (const subdir of PROJECT_SKILL_SUBDIRS) {
-    if (norm.endsWith("/" + subdir)) {
-      return { root: norm.slice(0, norm.length - subdir.length - 1), subdir };
-    }
-  }
-  const i = norm.lastIndexOf("/");
-  return i > 0 ? { root: norm.slice(0, i), subdir: norm.slice(i + 1) } : { root: "", subdir: norm };
-}
-
-/** 已部署徽章 tooltip：逐行列出全部部署位置（root 显示 basename） */
+/** 已部署徽章 tooltip：逐行列出全部部署位置（root 显示 basename，字段结构化直读） */
 function deploymentTooltip(skill: Skill): string {
   return (skill.project_deployments ?? [])
-    .map((dep) => {
-      const { root, subdir } = splitDeployment(dep);
-      return `${rootDisplayName(root)}/${subdir}`;
-    })
+    .map((d) => `${rootDisplayName(d.root)}/${d.subdir}`)
     .join("\n");
 }
 

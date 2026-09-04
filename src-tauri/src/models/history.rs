@@ -22,7 +22,7 @@ pub struct HistoryEntry {
     /// v0.4：项目目标根（normalize 后字符串，可能含 `~`）。仅项目作用域条目携带。
     #[serde(default)]
     pub target_root: Option<String>,
-    /// v0.4：项目目标技能子目录（PROJECT_SKILL_SUBDIRS 之一）。
+    /// v0.4：项目目标技能子目录（沙箱校验集之一；历史条目可能携带遗留值如 `.github/skills`）。
     #[serde(default)]
     pub target_subdir: Option<String>,
     pub undone: bool,

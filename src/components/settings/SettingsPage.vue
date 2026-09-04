@@ -132,15 +132,8 @@ function detectCurrentFolder(root: string) {
 }
 
 // ── v0.4（M3）：项目作用域设置——分发默认方式 + 每根默认子目录 + 子目录概览 ──
-
-/** 后端 utils::path::PROJECT_SKILL_SUBDIRS 的前端镜像（顺序即下拉顺序） */
-const PROJECT_SKILL_SUBDIRS: readonly string[] = [
-  ".claude/skills",
-  ".agents/skills",
-  ".codex/skills",
-  ".github/skills",
-  "skills",
-];
+// v0.4 重构：子目录候选不再有前端硬编码清单——一律取自 projectsStore.targets
+// （后端按「启用的 agent」派生 + 通用裸 skills，含「将创建」候选）。
 
 /** Junction 是 Windows 专属概念：该提示只在 Windows 显示 */
 const isWindowsPlatform = /windows|win32|win64/i.test(
@@ -219,6 +212,41 @@ function existingTargetsFor(root: string) {
   return projectsStore.targets.filter(
     (tg) => tg.exists && normalizeRootKey(tg.root) === key
   );
+}
+
+/**
+ * 某项目根的「默认子目录」下拉候选：targets 中该根全部 subdir（含 exists=false 的
+ * 「将创建」候选，list_project_targets(includeMissing=true) 派生），按 targets 现有
+ * 顺序去重。targets 为空 = fetchTargets 尚未回填 → 下拉退化为禁用态 + title 提示。
+ */
+function subdirOptionsFor(root: string): string[] {
+  const key = normalizeRootKey(root);
+  const out: string[] = [];
+  const seen = new Set<string>();
+  for (const tg of projectsStore.targets) {
+    if (normalizeRootKey(tg.root) !== key) continue;
+    if (!seen.has(tg.subdir)) {
+      seen.add(tg.subdir);
+      out.push(tg.subdir);
+    }
+  }
+  return out;
+}
+
+/**
+ * 遗留值兜底：当前配置值不在候选里（如旧版 .github/skills、已禁用 agent 的目录），
+ * 或根尚未出现在 targets——仍渲染一个带「（当前）」后缀的 option，不静默吞值，
+ * 用户可经原 setProjectSubdirDefault 流程切走或清除。
+ */
+function legacySubdirFor(root: string): string {
+  const current = subdirDefaultFor(root);
+  if (!current || subdirOptionsFor(root).includes(current)) return "";
+  return current;
+}
+
+/** 下拉是否有可选项（无候选且无遗留值 → 禁用态，等 targets 回填） */
+function hasSubdirChoices(root: string): boolean {
+  return subdirOptionsFor(root).length > 0 || legacySubdirFor(root) !== "";
 }
 
 async function pickVibePath() {
@@ -633,14 +661,19 @@ async function handleAutoCheckUpdatesChange(enabled: boolean) {
                   <span class="text-[10px]" style="color: var(--c-text-tertiary);">{{ t('projects.subdirDefault') }}</span>
                   <select
                     :value="subdirDefaultFor(root)"
-                    :disabled="savingSubdirRoot === root"
-                    class="max-w-[180px] rounded-md border px-2 py-1 text-[11px] cursor-pointer"
+                    :disabled="savingSubdirRoot === root || !hasSubdirChoices(root)"
+                    class="max-w-[180px] rounded-md border px-2 py-1 text-[11px]"
+                    :class="hasSubdirChoices(root) ? 'cursor-pointer' : 'cursor-not-allowed opacity-60'"
                     style="background: var(--c-bg); border-color: var(--c-border); color: var(--c-text);"
-                    :title="t('projects.subdirDefaultHint')"
+                    :title="hasSubdirChoices(root) ? t('projects.subdirDefaultHint') : t('settings.project_subdir_loading')"
                     @change="handleSubdirDefaultChange($event, root)"
                   >
                     <option value="">{{ t('settings.project_subdir_unset') }}</option>
-                    <option v-for="sub in PROJECT_SKILL_SUBDIRS" :key="sub" :value="sub">{{ sub }}</option>
+                    <option v-for="sub in subdirOptionsFor(root)" :key="sub" :value="sub">{{ sub }}</option>
+                    <!-- 遗留值（不在派生候选中，如旧 .github/skills / 已禁用 agent 目录）：带「（当前）」后缀兜底渲染 -->
+                    <option v-if="legacySubdirFor(root)" :value="legacySubdirFor(root)">
+                      {{ t('settings.project_subdir_current_suffix', { sub: legacySubdirFor(root) }) }}
+                    </option>
                   </select>
                   <button class="cursor-pointer hover:opacity-80 transition-colors" style="color: var(--c-danger);" :title="t('settings.project_roots_remove')" @click="removeProjectRoot(root)">&times;</button>
                 </div>

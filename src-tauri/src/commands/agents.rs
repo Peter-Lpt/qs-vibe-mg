@@ -79,6 +79,9 @@ fn add_custom_agent_with_options_sync(
         additional_scan_dirs,
         enabled: true,
         auto_detected: false,
+        // 自定义 agent 不臆造项目级目录约定（None）；需要参与项目扫描/分发的用户
+        // 可直接编辑 .vibe-config.json 的 project_subdir 字段。
+        project_subdir: None,
     };
 
     config.agents.push(agent_config);

@@ -589,6 +589,8 @@
     "project_deploy_mode_no_junction": "符号链接为高级选项：项目分发不会回退成 Junction（Junction 进 Git 更不可移植），Windows 缺少符号链接权限时直接报错。",
     "project_subdir_unset": "未设置",
     "project_subdir_unset_hint": "未设置时，分发到该项目会让你选一次子目录并记住。",
+    "project_subdir_current_suffix": "{sub}（当前）",
+    "project_subdir_loading": "子目录候选加载中…",
     "project_scope_fallback": "当前项目根已从列表移除，作用域已回到全局。"
   },
   "projects": {

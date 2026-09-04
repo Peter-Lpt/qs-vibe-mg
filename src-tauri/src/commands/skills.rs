@@ -9,12 +9,14 @@ use uuid::Uuid;
 
 use crate::errors::VibeError;
 use crate::models::history::HistoryAction;
-use crate::models::skill::{ConflictType, Skill, SkillIssue, SkillSource, SkillUpdateCheck};
+use crate::models::skill::{
+    ConflictType, ProjectDeployment, Skill, SkillIssue, SkillSource, SkillUpdateCheck,
+};
 use crate::models::sync::SyncTarget;
 use crate::parsers::skill_md::parse_skill_md_full;
 use crate::utils::config::{
-    build_agents_from_config, invalidate_agents_cache, load_agents, load_config,
-    project_skill_roots,
+    build_agents_from_config, enabled_project_skill_subdirs, invalidate_agents_cache,
+    load_agents, load_config, project_skill_roots, project_skill_subdir_sandbox,
 };
 use crate::utils::datetime;
 use crate::utils::fs as vibe_fs;
@@ -28,7 +30,7 @@ use crate::utils::origin::{
     SOURCE_METHOD_MARKETPLACE, SOURCE_METHOD_NPM, SOURCE_METHOD_NPX,
 };
 use crate::utils::path::vibe_skills_dir;
-use crate::utils::target::{configured_project_roots, resolve_project_target};
+use crate::utils::target::{configured_project_roots_from, resolve_project_target};
 
 /// 递归扫描最大深度，超出后截断（P4 环路/深度保护）
 const MAX_SCAN_DEPTH: usize = 12;
@@ -280,7 +282,9 @@ pub fn list_plugin_skills_sync() -> Result<Vec<Skill>, VibeError> {
 
     // 标记已认领的 skill（已在中心库中的）；v0.4 评审 P1-3：同时暴露项目部署状态——
     // 否则认领/分发到项目的插件技能在插件视图永远显示「未认领」，可重复认领撞 D4
-    let deployment_roots = configured_project_roots()?;
+    // 部署探测用启用派生集（与扫描/目标枚举同源，不复读 config）。
+    let deployment_roots = configured_project_roots_from(&config);
+    let deployment_subdirs = enabled_project_skill_subdirs(&config);
     for skill in &mut skills {
         let skill_path = vibe_dir.join(&skill.id);
         skill.adopted = skill_path.exists();
@@ -289,10 +293,13 @@ pub fn list_plugin_skills_sync() -> Result<Vec<Skill>, VibeError> {
             if !expanded.is_dir() {
                 continue;
             }
-            for relative in crate::utils::path::PROJECT_SKILL_SUBDIRS {
+            for relative in &deployment_subdirs {
                 let candidate = expanded.join(relative).join(&skill.id);
                 if candidate.exists() || vibe_fs::is_link(&candidate) {
-                    deployments.push(format!("{}/{}", raw, relative));
+                    deployments.push(ProjectDeployment {
+                        root: raw.clone(),
+                        subdir: relative.clone(),
+                    });
                 }
             }
         }
@@ -1796,9 +1803,11 @@ fn find_installed_skill_root(project_root: &Path, command: &str) -> Result<std::
     const TIME_WINDOW: std::time::Duration = std::time::Duration::from_secs(5);
     let started_at = std::time::SystemTime::now();
 
-    // F21：与扫描同源的目录约定
-    let search_bases: Vec<std::path::PathBuf> = crate::utils::path::PROJECT_SKILL_SUBDIRS
-        .iter()
+    // v0.4 重构：命令安装落位只认「启用派生集」（enabled agent 的项目目录 ∪ 通用 skills）
+    // ——与目标枚举/扫描同源；遗留目录不再作为新安装位置。
+    let config = load_config()?;
+    let search_bases: Vec<std::path::PathBuf> = enabled_project_skill_subdirs(&config)
+        .into_iter()
         .map(|relative| project_root.join(relative))
         .collect();
 
@@ -2502,11 +2511,14 @@ fn delete_project_source_sync(skill_id: &str, source_path: &str) -> Result<(), V
     Ok(())
 }
 
-/// 从来源路径反推 (项目根, 技能子目录)：仅当子目录命中白名单时返回，否则 (None, None)。
+/// 从来源路径反推 (项目根, 技能子目录)：仅当子目录命中**沙箱校验集**时返回，
+/// 否则 (None, None)。历史回放用——宽进语义，遗留目录（`.github/skills`、
+/// 已禁用 agent 的约定目录）条目仍需能反解出 target_root/target_subdir。
 fn derive_project_target_fields(
     config: &crate::utils::config::Config,
     target: &Path,
 ) -> (Option<String>, Option<String>) {
+    let sandbox = project_skill_subdir_sandbox(config);
     for root in config.project_roots.iter() {
         let Ok(expanded) = crate::utils::path::expand_tilde(root) else {
             continue;
@@ -2517,7 +2529,7 @@ fn derive_project_target_fields(
             continue;
         };
         let relative_str = relative.to_string_lossy().replace('\\', "/");
-        if crate::utils::path::PROJECT_SKILL_SUBDIRS.contains(&relative_str.as_str()) {
+        if sandbox.iter().any(|s| s == &relative_str) {
             return (Some(crate::utils::target::normalize_root_str(root)), Some(relative_str));
         }
     }
@@ -2660,11 +2672,13 @@ fn scan_project_sources(
     hash_cache: &mut crate::utils::hash::HashCache,
 ) -> Result<(), VibeError> {
     let config = load_config()?;
+    // v0.4 重构：扫描目录列表 = 启用派生集（enabled agent 的 project_subdir ∪ 通用
+    // "skills"）——装了哪个 agent 就扫哪个目录，`.github/skills` 不再主动扫描。
+    let subdirs = enabled_project_skill_subdirs(&config);
 
     for root in project_skill_roots(&config) {
         let root_id = format!("project:{}", root.to_string_lossy().replace('\\', "/"));
-        // F21：目录列表统一取 PROJECT_SKILL_SUBDIRS 常量
-        for relative in crate::utils::path::PROJECT_SKILL_SUBDIRS {
+        for relative in &subdirs {
             let skill_root = root.join(relative);
             if !skill_root.exists() || !skill_root.is_dir() {
                 continue;
@@ -3954,6 +3968,67 @@ mod project_scope_tests {
         let _ = fs::remove_dir_all(&cache_root);
         let _ = fs::remove_dir_all(&empty_codex);
         outcome.expect("adopt-to-project flow");
+    }
+
+    #[test]
+    fn project_deployments_expose_structured_root_and_subdir() {
+        // v0.4 重构契约：project_deployments 为结构化对象数组（root/subdir 分离），
+        // 探测用启用派生集——`.github/skills` 遗留目录即使真实存在也不再上报
+        // （不暴露为可分发目标；沙箱仍放行见 project.rs 的对应测试）。
+        // Sandbox::new 内部持全局 env_lock 到 drop——其存续期内可安全 set_var。
+        let project = unique_tmp("deproot");
+        let _sandbox = Sandbox::new(&[project.as_path()]);
+        let (cache_root, _skill_dir) = fake_legacy_plugin_skill("depcache", "dep-skill");
+        let empty_codex = unique_tmp("empty-codex-dep");
+        fs::create_dir_all(&empty_codex).unwrap();
+        let prev_claude = std::env::var_os("CLAUDE_CONFIG_DIR");
+        let prev_codex = std::env::var_os("CODEX_HOME");
+        std::env::set_var("CLAUDE_CONFIG_DIR", &cache_root);
+        std::env::set_var("CODEX_HOME", &empty_codex);
+        let root_raw = project.to_string_lossy().replace('\\', "/");
+
+        make_skill(&project.join(".claude/skills"), "dep-skill", "d");
+        make_skill(&project.join(".github/skills"), "dep-skill", "legacy");
+
+        let outcome = (|| -> Result<(), VibeError> {
+            let skills = list_plugin_skills_sync()?;
+            let skill = skills
+                .iter()
+                .find(|s| s.id == "dep-skill")
+                .expect("插件技能应被扫描到");
+            assert_eq!(
+                skill.project_deployments.len(),
+                1,
+                "启用派生集外的 .github/skills 不应上报：{:?}",
+                skill.project_deployments
+            );
+            let dep = &skill.project_deployments[0];
+            assert_eq!(dep.root, root_raw);
+            assert_eq!(dep.subdir, ".claude/skills");
+
+            // 序列化契约（前端消费）：对象数组、字段名 root/subdir（snake_case 无嵌套改名）
+            let v = serde_json::to_value(&skill.project_deployments).unwrap();
+            let arr = v.as_array().unwrap();
+            assert!(arr[0].is_object(), "元素必须是对象：{}", arr[0]);
+            assert_eq!(arr[0]["root"], serde_json::json!(root_raw.as_str()));
+            assert_eq!(arr[0]["subdir"], serde_json::json!(".claude/skills"));
+            // 反解不再是字符串拼接：root 含 '/' 时也不会与 subdir 混叠
+            let back: Vec<ProjectDeployment> = serde_json::from_value(v).unwrap();
+            assert_eq!(back[0].subdir, ".claude/skills");
+            Ok(())
+        })();
+
+        match &prev_claude {
+            Some(v) => std::env::set_var("CLAUDE_CONFIG_DIR", v),
+            None => std::env::remove_var("CLAUDE_CONFIG_DIR"),
+        }
+        match &prev_codex {
+            Some(v) => std::env::set_var("CODEX_HOME", v),
+            None => std::env::remove_var("CODEX_HOME"),
+        }
+        let _ = fs::remove_dir_all(&cache_root);
+        let _ = fs::remove_dir_all(&empty_codex);
+        outcome.expect("project_deployments 结构化契约");
     }
 
 }

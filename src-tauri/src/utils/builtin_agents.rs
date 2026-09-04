@@ -10,6 +10,9 @@ use crate::utils::config::AgentConfig;
 
 /// 全部内置 agent 的默认配置。仅用于「配置不存在 / 缺失内置项」时的补全，
 /// 不会覆盖用户对已有 agent 的自定义。
+///
+/// `project_subdir`：该 agent 在项目根下的技能子目录约定（v0.4 重构，项目技能
+/// 目录由启用 agent 派生）。无公开/明确项目级目录约定的 agent 填 None——不臆造。
 pub fn default_agents() -> Vec<AgentConfig> {
     vec![
         AgentConfig {
@@ -21,6 +24,7 @@ pub fn default_agents() -> Vec<AgentConfig> {
             additional_scan_dirs: Vec::new(),
             enabled: true,
             auto_detected: true,
+            project_subdir: Some(".claude/skills".to_string()),
         },
         AgentConfig {
             id: "hermes".to_string(),
@@ -31,6 +35,7 @@ pub fn default_agents() -> Vec<AgentConfig> {
             additional_scan_dirs: Vec::new(),
             enabled: true,
             auto_detected: true,
+            project_subdir: None,
         },
         AgentConfig {
             id: "pi-agent".to_string(),
@@ -41,6 +46,7 @@ pub fn default_agents() -> Vec<AgentConfig> {
             additional_scan_dirs: Vec::new(),
             enabled: true,
             auto_detected: true,
+            project_subdir: None,
         },
         AgentConfig {
             id: "opencode".to_string(),
@@ -51,6 +57,7 @@ pub fn default_agents() -> Vec<AgentConfig> {
             additional_scan_dirs: Vec::new(),
             enabled: true,
             auto_detected: true,
+            project_subdir: None,
         },
         AgentConfig {
             id: "codex".to_string(),
@@ -61,6 +68,7 @@ pub fn default_agents() -> Vec<AgentConfig> {
             additional_scan_dirs: vec!["~/.agents/skills".to_string()],
             enabled: true,
             auto_detected: true,
+            project_subdir: Some(".codex/skills".to_string()),
         },
         AgentConfig {
             id: "gemini-cli".to_string(),
@@ -71,6 +79,7 @@ pub fn default_agents() -> Vec<AgentConfig> {
             additional_scan_dirs: Vec::new(),
             enabled: true,
             auto_detected: true,
+            project_subdir: Some(".gemini/skills".to_string()),
         },
         AgentConfig {
             id: "qwen-code".to_string(),
@@ -81,6 +90,7 @@ pub fn default_agents() -> Vec<AgentConfig> {
             additional_scan_dirs: Vec::new(),
             enabled: true,
             auto_detected: true,
+            project_subdir: Some(".qwen/skills".to_string()),
         },
         AgentConfig {
             id: "cursor".to_string(),
@@ -91,6 +101,7 @@ pub fn default_agents() -> Vec<AgentConfig> {
             additional_scan_dirs: Vec::new(),
             enabled: true,
             auto_detected: true,
+            project_subdir: Some(".cursor/skills".to_string()),
         },
         AgentConfig {
             id: "mimocode".to_string(),
@@ -101,6 +112,7 @@ pub fn default_agents() -> Vec<AgentConfig> {
             additional_scan_dirs: Vec::new(),
             enabled: true,
             auto_detected: true,
+            project_subdir: None,
         },
         AgentConfig {
             id: "agents-shared".to_string(),
@@ -111,6 +123,7 @@ pub fn default_agents() -> Vec<AgentConfig> {
             additional_scan_dirs: Vec::new(),
             enabled: true,
             auto_detected: true,
+            project_subdir: Some(".agents/skills".to_string()),
         },
     ]
 }
@@ -173,5 +186,28 @@ mod tests {
                 agent.id
             );
         }
+    }
+
+    #[test]
+    fn default_enabled_project_subdirs_exclude_github() {
+        // v0.4 重构：默认配置（全部内置 agent 启用）派生的项目技能子目录恰为
+        // 6 个 agent 约定目录 + 通用 "skills"；`.github/skills`（Copilot 约定，
+        // 内置清单无此 agent）不再出现。
+        let config = crate::utils::config::default_config();
+        let mut subdirs = crate::utils::config::enabled_project_skill_subdirs(&config);
+        subdirs.sort();
+        assert_eq!(
+            subdirs,
+            vec![
+                ".agents/skills",
+                ".claude/skills",
+                ".codex/skills",
+                ".cursor/skills",
+                ".gemini/skills",
+                ".qwen/skills",
+                "skills",
+            ]
+        );
+        assert!(!subdirs.iter().any(|s| s == ".github/skills"));
     }
 }

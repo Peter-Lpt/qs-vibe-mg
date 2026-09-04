@@ -96,6 +96,11 @@ pub struct AgentConfig {
     pub enabled: bool,
     #[serde(default = "default_true")]
     pub auto_detected: bool,
+    /// v0.4 重构：该 agent 在项目根下的技能子目录约定（如 `.claude/skills`）。
+    /// 项目技能子目录集合由启用 agent 的本字段派生（见 `enabled_project_skill_subdirs`），
+    /// 不再硬编码；`None` = 无公开/明确的项目级目录约定。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub project_subdir: Option<String>,
 }
 
 fn default_sync_mode() -> String {
@@ -157,6 +162,64 @@ pub struct ProjectRootSuggestion {
     pub path: String,
     pub is_current: bool,
     pub matched_dirs: Vec<String>,
+}
+
+// ── v0.4 重构：项目技能子目录「两套集合」（集中于此，path.rs 只留常量） ──────
+//
+// 集合①（启用派生集）：所有 enabled=true 且 project_subdir=Some(s) 的 agent 的 s
+//   （按 agents 顺序去重）+ 通用 "skills"。供目标枚举 / 扫描 / 命令安装落位 /
+//   suggest matched_dirs / 分发目标——「装了哪个 agent 就适配哪个目录」。
+// 集合②（沙箱校验集）：集合① ∪ 全部 agent（不论 enabled）声明的 project_subdir
+//   ∪ 通用 "skills" ∪ LEGACY_PROJECT_SKILL_SUBDIRS。供 resolve_project_target
+//   白名单、set_project_subdir_default 校验、undo 回放越界判定、
+//   derive_project_target_fields 命中判定——遗留 `.github/skills` 历史条目
+//   必须继续放行，否则存量 undo 会坏（数据安全）。
+
+/// 规范化 agent 声明的项目技能子目录：trim + 反斜杠转正斜杠；空白值视为无。
+fn normalize_project_subdir(raw: &str) -> Option<String> {
+    let trimmed = raw.trim().replace('\\', "/");
+    if trimmed.is_empty() {
+        None
+    } else {
+        Some(trimmed)
+    }
+}
+
+/// 去重追加（保持首次出现顺序）。
+fn push_unique(out: &mut Vec<String>, value: &str) {
+    if !out.iter().any(|s| s == value) {
+        out.push(value.to_string());
+    }
+}
+
+/// 集合①：启用派生集（enabled agent 的 project_subdir + 通用 "skills"）。
+pub fn enabled_project_skill_subdirs(config: &Config) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    for agent in &config.agents {
+        if !agent.enabled {
+            continue;
+        }
+        if let Some(sub) = agent.project_subdir.as_deref().and_then(normalize_project_subdir) {
+            push_unique(&mut out, &sub);
+        }
+    }
+    push_unique(&mut out, crate::utils::path::GENERIC_PROJECT_SKILL_SUBDIR);
+    out
+}
+
+/// 集合②：沙箱校验集（集合① ∪ 全部 agent 声明 ∪ 通用 ∪ 遗留清单）。
+/// 校验语义是「宽进」：宁可放行历史/禁用 agent 的目录，也不破坏存量 undo。
+pub fn project_skill_subdir_sandbox(config: &Config) -> Vec<String> {
+    let mut out = enabled_project_skill_subdirs(config);
+    for agent in &config.agents {
+        if let Some(sub) = agent.project_subdir.as_deref().and_then(normalize_project_subdir) {
+            push_unique(&mut out, &sub);
+        }
+    }
+    for legacy in crate::utils::path::LEGACY_PROJECT_SKILL_SUBDIRS {
+        push_unique(&mut out, legacy);
+    }
+    out
 }
 
 fn normalize_agent_kind(id: &str, kind: &str) -> String {
@@ -337,6 +400,11 @@ pub fn suggest_project_roots() -> Vec<ProjectRootSuggestion> {
         Err(_) => return Vec::new(),
     };
 
+    // v0.4 重构：matched_dirs 探测改用「启用派生集」（装了哪个 agent 适配哪个目录），
+    // 不再主动暴露 `.github/skills` 等遗留/禁用 agent 目录。
+    let config = load_config().unwrap_or_else(|_| default_config());
+    let subdirs = enabled_project_skill_subdirs(&config);
+
     let mut suggestions = Vec::new();
     let mut seen = std::collections::HashSet::new();
     let mut current = Some(cwd.as_path());
@@ -348,10 +416,9 @@ pub fn suggest_project_roots() -> Vec<ProjectRootSuggestion> {
         }
 
         let mut matched_dirs = Vec::new();
-        // F21：目录列表统一取 PROJECT_SKILL_SUBDIRS 常量
-        for relative in crate::utils::path::PROJECT_SKILL_SUBDIRS {
+        for relative in &subdirs {
             if dir.join(relative).is_dir() {
-                matched_dirs.push(relative.to_string());
+                matched_dirs.push(relative.clone());
             }
         }
 
@@ -387,6 +454,91 @@ mod tests {
             "F:/workspace/demo/repo".to_string(),
             "D:/workspace/other".to_string(),
         ]);
+    }
+
+    fn agent(id: &str, enabled: bool, subdir: Option<&str>) -> AgentConfig {
+        AgentConfig {
+            id: id.to_string(),
+            name: id.to_string(),
+            skills_dir: format!("~/.{}/skills", id),
+            kind: "agent".to_string(),
+            detect_dir: None,
+            additional_scan_dirs: Vec::new(),
+            enabled,
+            auto_detected: false,
+            project_subdir: subdir.map(|s| s.to_string()),
+        }
+    }
+
+    fn config_with(agents: Vec<AgentConfig>) -> Config {
+        let mut config = default_config();
+        config.agents = agents;
+        config
+    }
+
+    #[test]
+    fn enabled_set_follows_agent_order_dedups_and_appends_generic() {
+        // claude 声明两次（重复去重）；hermes 无约定；尾部无 "skills" 时追加
+        let config = config_with(vec![
+            agent("claude-code", true, Some(".claude/skills")),
+            agent("codex", true, Some(".claude/skills")), // 与他 agent 同目录 → 去重
+            agent("hermes", true, None),
+            agent("cursor", true, Some(".cursor/skills")),
+        ]);
+        assert_eq!(
+            enabled_project_skill_subdirs(&config),
+            vec![".claude/skills", ".cursor/skills", "skills"]
+        );
+    }
+
+    #[test]
+    fn disabled_agent_drops_from_enabled_set_but_stays_in_sandbox() {
+        let config = config_with(vec![
+            agent("claude-code", true, Some(".claude/skills")),
+            agent("gemini-cli", false, Some(".gemini/skills")),
+        ]);
+        let enabled = enabled_project_skill_subdirs(&config);
+        assert!(!enabled.iter().any(|s| s == ".gemini/skills"));
+        let sandbox = project_skill_subdir_sandbox(&config);
+        assert!(
+            sandbox.iter().any(|s| s == ".gemini/skills"),
+            "禁用 agent 的声明目录必须仍在沙箱集：{:?}",
+            sandbox
+        );
+    }
+
+    #[test]
+    fn github_legacy_only_in_sandbox_not_enabled() {
+        // 内置清单已无 Copilot agent：.github/skills 不得出现在启用派生集，
+        // 但必须在沙箱集（存量历史条目 undo 不破坏）。
+        let config = default_config();
+        let enabled = enabled_project_skill_subdirs(&config);
+        assert!(
+            !enabled.iter().any(|s| s == ".github/skills"),
+            "enabled 集混入遗留目录：{:?}",
+            enabled
+        );
+        let sandbox = project_skill_subdir_sandbox(&config);
+        assert!(sandbox.iter().any(|s| s == ".github/skills"));
+    }
+
+    #[test]
+    fn sandbox_contains_all_enabled_and_generic() {
+        let config = default_config();
+        let enabled = enabled_project_skill_subdirs(&config);
+        let sandbox = project_skill_subdir_sandbox(&config);
+        for sub in &enabled {
+            assert!(sandbox.iter().any(|s| s == sub), "沙箱集缺 {}", sub);
+        }
+        assert!(sandbox
+            .iter()
+            .any(|s| s == crate::utils::path::GENERIC_PROJECT_SKILL_SUBDIR));
+        // 集合是 Vec<String>：不允许出现重复项
+        let mut dedup = sandbox.clone();
+        dedup.sort();
+        let before = dedup.len();
+        dedup.dedup();
+        assert_eq!(before, dedup.len(), "沙箱集含重复项：{:?}", sandbox);
     }
 }
 

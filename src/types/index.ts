@@ -70,8 +70,8 @@ export interface Skill {
   plugin_enabled?: boolean;
   /** 是否已认领到中心库（仅对 plugin skills 有效） */
   adopted?: boolean;
-  /** v0.4：已分发到的项目位置清单，元素为 `${root}/${subdir}`（root 为配置原样字符串，可能含 ~） */
-  project_deployments?: string[];
+  /** v0.4：已分发到的项目位置清单（结构化元素，见 ProjectDeployment；root 为配置原样字符串，可能含 ~） */
+  project_deployments?: ProjectDeployment[];
 }
 
 export interface Agent {
@@ -162,11 +162,13 @@ export interface SkillIssue {
 /**
  * 项目部署目标：某个项目根下的一个技能子目录位置。
  * 后端 `list_project_targets` 返回该结构。
+ * v0.4 重构：候选子目录不再是固定枚举清单——由「启用的 agent」派生 + 通用裸 `skills`
+ * （`.github/skills` 已不再是目标/扫描项）；前端动态候选一律取自本结构的 `subdir`。
  */
 export interface ProjectTarget {
   /** 配置中的项目根，原样字符串（可能含 `~`，未展开） */
   root: string;
-  /** 技能子目录：'.claude/skills' | '.agents/skills' | '.codex/skills' | '.github/skills' | 'skills' */
+  /** 技能子目录（派生动态值，如 '.claude/skills' / 'skills'；无前端硬编码白名单） */
   subdir: string;
   /** 解析后的绝对路径（root + subdir） */
   path: string;
@@ -177,8 +179,23 @@ export interface ProjectTarget {
 }
 
 /**
+ * 项目部署事实（输出）：`Skill.project_deployments` 的元素。
+ * v0.4 重构：原为字符串 `${root}/${subdir}`——root 含 `/`（几乎所有绝对路径）时
+ * 只能靠「已知 subdir 白名单后缀」反解，前后端各维护一份镜像清单；
+ * 改结构化后不再依赖任何后缀解析，root/subdir 边界由后端直接给出。
+ */
+export interface ProjectDeployment {
+  /** 配置原样项目根（normalize 后，可能含 `~`） */
+  root: string;
+  /** 技能子目录（后端派生候选，如 ".claude/skills" / "skills"） */
+  subdir: string;
+}
+
+/**
  * 描述一个目标项目位置的入参（sync/adopt/detach/batch 命令的参数体）。
  * root 为配置原样字符串（与 ProjectTarget.root 一致，可能含 `~`）。
+ * 与 ProjectDeployment 形状相同但语义不同：本接口是「动作输入」（用户/调用方选定的目标），
+ * ProjectDeployment 是「部署事实输出」（后端扫描得出），故保留两者不合并。
  */
 export interface ProjectDeploymentTarget {
   root: string;

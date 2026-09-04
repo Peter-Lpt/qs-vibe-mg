@@ -59,7 +59,7 @@ const rootOptions = computed(() => {
   return projectRoots.value;
 });
 
-/** 当前 root 的 5 个候选子目录（include_missing=true 时含不存在的，标注「将创建」） */
+/** 当前 root 的候选子目录（后端按「启用的 agent」派生 + 通用 skills；include_missing=true 时含不存在的，标注「将创建」） */
 const subdirOptions = computed(() =>
   projectRoot.value ? projectsStore.targetsForRoot(projectRoot.value) : []
 );
@@ -76,7 +76,7 @@ function rootDisplayName(root: string): string {
 
 function ensureTargets() {
   if (projectsStore.targets.length === 0 && !projectsStore.loading) {
-    // include_missing=true：列全 5 个候选子目录（exists=false 的标注将创建）
+    // include_missing=true：列全派生候选子目录（exists=false 的标注将创建）
     void projectsStore.fetchTargets(true);
   }
 }
@@ -102,17 +102,13 @@ function inferredFolderName(): string {
   return i >= 0 ? norm.slice(i + 1) : norm;
 }
 
-/** 同名技能已部署在该 root 的哪个 subdir（依据 project_deployments = `${root}/${subdir}`） */
+/** 同名技能已部署在该 root 的哪个 subdir（project_deployments 结构化字段：root 归一比较，不再拆字符串） */
 function findDeployedSubdirFor(name: string): string | null {
   const skill = skillsStore.skills.find((s) => s.id === name);
   const deps = skill?.project_deployments ?? [];
-  const prefix = normalizeProjectPath(projectRoot.value).replace(/\/+$/, "") + "/";
+  const key = rootKey(projectRoot.value);
   for (const dep of deps) {
-    const nd = normalizeProjectPath(dep);
-    if (nd.startsWith(prefix)) {
-      const rest = nd.slice(prefix.length);
-      if (rest) return rest;
-    }
+    if (rootKey(dep.root) === key && dep.subdir) return dep.subdir;
   }
   return null;
 }

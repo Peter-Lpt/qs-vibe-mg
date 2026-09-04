@@ -80,9 +80,16 @@ pub const RESERVED_SKILL_NAMES: &[&str] = &[
     ".vibe-origin",
 ];
 
-/// F21：项目根下的技能子目录约定（唯一来源）。
-/// 此前列表在 skills.rs 扫描/命令安装与 config.rs 建议三处硬编码复制。
-pub const PROJECT_SKILL_SUBDIRS: &[&str] = &[
+/// v0.4 重构：项目技能子目录从 agent 配置（`AgentConfig::project_subdir`）派生，
+/// 不再硬编码清单。裸根 `skills/` 为「通用位置」，始终参与派生集与沙箱集。
+pub const GENERIC_PROJECT_SKILL_SUBDIR: &str = "skills";
+
+/// 旧版硬编码清单（F21 时代的 PROJECT_SKILL_SUBDIRS）。
+/// **不再主动扫描、不再暴露为分发目标**——仅为沙箱校验白名单的兼容兜底：
+/// 存量历史条目（尤其 `.github/skills`，Copilot 约定但已无内置 agent）的
+/// undo 回放、`project_subdir_defaults` 旧值校验必须继续放行，否则数据安全受损。
+/// 派生集合函数见 `crate::utils::config::{enabled_project_skill_subdirs, project_skill_subdir_sandbox}`。
+pub const LEGACY_PROJECT_SKILL_SUBDIRS: &[&str] = &[
     ".claude/skills",
     ".agents/skills",
     ".codex/skills",

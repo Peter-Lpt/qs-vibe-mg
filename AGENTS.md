@@ -78,7 +78,7 @@ $env:CARGO_HOME = "D:\environment\rust\.cargo"
   - `update_skill` —— git 来源 `git pull --ff-only`（冲突时要求 force），命令来源执行 `update_command`；更新前快照到 `.trash/pre-update/` 并记录 `Update` 历史（undo 可回滚更新前内容）。
   - `delete_library_skill` —— 先快照到 `.trash/` 再删除，并清理各 agent 上的链接。
   - `detect_issues`；`load_update_checks`（读取上次落盘的更新检测结果）。
-- `project.rs`（v0.4 项目作用域，核心新增）：`list_project_targets`（config.project_roots × PROJECT_SKILL_SUBDIRS 只读派生，不进配置/agents）；`sync_library_to_project`（copy-first 分发/更新：mode 默认取 `project_deploy_mode_default`，项目 symlink 禁 junction 回退，漂移需 force、先快照 `.trash/project-deploys/`，幂等显式返回）；`adopt_project_skill_to_library`（并入库默认保留项目文件；link_mode=并入并转链单一历史变体；库位为链接时拒绝 force 覆盖——reference 安装保护）；`detach_project_link`（摘链回独立副本）；`batch_project_link_action`（deploy/import/detach/remove 单技能×多目标，无 force）；`remove_project_copy`。历史条目以 `target_root`/`target_subdir` 结构化字段承载项目目标（agent_id 保持 agent 专用）。
+- `project.rs`（v0.4 项目作用域，核心新增）：`list_project_targets`（config.project_roots × **启用 agent 派生的项目子目录** 只读派生，不进配置/agents；派生集＝`enabled && project_subdir=Some` 的 agent 目录 ∪ 通用裸 `skills`，见下）；`sync_library_to_project`（copy-first 分发/更新：mode 默认取 `project_deploy_mode_default`，项目 symlink 禁 junction 回退，漂移需 force、先快照 `.trash/project-deploys/`，幂等显式返回）；`adopt_project_skill_to_library`（并入库默认保留项目文件；link_mode=并入并转链单一历史变体；库位为链接时拒绝 force 覆盖——reference 安装保护）；`detach_project_link`（摘链回独立副本）；`batch_project_link_action`（deploy/import/detach/remove 单技能×多目标，无 force）；`remove_project_copy`。历史条目以 `target_root`/`target_subdir` 结构化字段承载项目目标（agent_id 保持 agent 专用）。
 - `sync.rs`（符号链接管理，核心）：
   - 链接方向 **vibe→agent**：`create_link` / `remove_link` 在 `agent_dir/{skill}` 创建/移除指向 `~/.vibe-skills/{skill}` 的链接；`detach_keep_local_copy` 断开链接但保留本地副本；`remove_agent_skill_copy` 删除 agent 本地副本（进 trash）。
   - 镜像方向 **agent→vibe**（遗留，已注销）：`sync_agent_to_vibe` / `sync_category_to_vibe` / `remove_sync` / `remove_sync_skills` 曾在 `~/.vibe-skills/{agent_id}/` 下建镜像 symlink；前端零调用，实现保留但不再注册（镜像同步类操作不进 undo 链）。
@@ -95,8 +95,8 @@ $env:CARGO_HOME = "D:\environment\rust\.cargo"
 **解析（`parsers/`）**：`skill_md.rs` 解析 SKILL.md 的 YAML frontmatter（`name`、`description`，可选 `license`/`compatibility`/`metadata`）。
 
 **工具（`utils/`）**
-- `path.rs`：`~` 展开、`vibe_skills_dir()`（测试注入点 env `QS_VIBE_SKILLS_DIR`）；`validate_skill_id`（skill_id 纯名段校验，所有路径拼接命令与 undo 回放必须前置调用）、`validate_git_url`（scheme 白名单 + 拒绝 `ext::` 传输器）、`validate_relative_segment`、`PROJECT_SKILL_SUBDIRS` 常量。
-- `config.rs`：读写 `.vibe-config.json`；从配置构建 agents；`scan_linked_skills`、`project_skill_roots`、`suggest_project_roots`（带缓存与 `invalidate_agents_cache`）。
+- `path.rs`：`~` 展开、`vibe_skills_dir()`（测试注入点 env `QS_VIBE_SKILLS_DIR`）；`validate_skill_id`（skill_id 纯名段校验，所有路径拼接命令与 undo 回放必须前置调用）、`validate_git_url`（scheme 白名单 + 拒绝 `ext::` 传输器）、`validate_relative_segment`；项目子目录常量：`GENERIC_PROJECT_SKILL_SUBDIR`（通用裸 `skills`）+ `LEGACY_PROJECT_SKILL_SUBDIRS`（仅沙箱兼容——含 `.github/skills`，不再主动扫描/暴露为分发目标，保证存量历史条目 undo 不破坏）。
+- `config.rs`：读写 `.vibe-config.json`；从配置构建 agents；`scan_linked_skills`、`project_skill_roots`、`suggest_project_roots`（带缓存与 `invalidate_agents_cache`）；**项目子目录派生双集合**：`enabled_project_skill_subdirs`（扫描/目标枚举/分发落位用，启用即参与）与 `project_skill_subdir_sandbox`（命令校验与 undo 回放沙箱用 ⊇ 全部 agent 声明 ∪ 通用 ∪ 遗留清单——agent 禁用/删除不破坏历史回放）；`AgentConfig.project_subdir: Option<String>` 声明各 agent 的项目级技能目录（内置映射：claude-code→.claude/skills、codex→.codex/skills、agents-shared→.agents/skills、gemini-cli→.gemini/skills、qwen-code→.qwen/skills、cursor→.cursor/skills；hermes/pi-agent/opencode/mimocode=None 无公开约定；自定义 agent 可直接编辑 .vibe-config.json 声明）。
 - `fs.rs`：跨平台 symlink（`create_symlink_with_report`、`remove_symlink`、`is_link`、`read_link_target`、`copy_dir_all`/`copy_skill_dir_all`、`clear_skill_dir_contents`、`detach_link_keep_copy`、`is_path_within` 路径守卫）。
 - `hash.rs`：目录 SHA-256 哈希 + 哈希缓存（`.hash-cache`，性能优化，避免重复读文件）。
 - `origin.rs`：来源溯源——`SkillOrigin` 的 probe/read/write，`GitProbe`（remote_url/commit/branch），`trust_level`/`update_status` 推断，`build_*_origin`，git fetch/pull 命令，`normalize_source_method`（git / local-folder / npm / npx / marketplace）。
@@ -122,7 +122,7 @@ $env:CARGO_HOME = "D:\environment\rust\.cargo"
 
 ### 支持的 agent 与来源
 
-默认路径：`~/.claude/skills/`、`~/.hermes/skills/`（Windows：`%LOCALAPPDATA%\hermes\skills`）、`~/.pi/agent/skills/`、`~/.config/opencode/skills/`、`~/.codex/skills/`、`~/.config/mimocode/skills/`、`~/.agents/skills/`。此外还扫描**项目根**下的 `.claude/skills`/`.agents/skills`/`.codex/skills`/`.github/skills`/`skills`，以及 **Claude / Codex 插件市场缓存**（`~/.claude/plugins/cache`、`~/.codex/plugins/cache`）。
+默认路径：`~/.claude/skills/`、`~/.hermes/skills/`（Windows：`%LOCALAPPDATA%\hermes\skills`）、`~/.pi/agent/skills/`、`~/.config/opencode/skills/`、`~/.codex/skills/`、`~/.config/mimocode/skills/`、`~/.agents/skills/`。此外还扫描**项目根**下由启用 agent 派生的技能子目录（`AgentConfig.project_subdir` 声明，见「配置」节；v0.4 起不再硬编码清单，`.github/skills` 已移除）+ 通用裸 `skills`，以及 **Claude / Codex 插件市场缓存**（`~/.claude/plugins/cache`、`~/.codex/plugins/cache`）。
 
 #### 插件市场缓存结构（校准于官方文档与实机数据）
 
@@ -148,7 +148,7 @@ $env:CARGO_HOME = "D:\environment\rust\.cargo"
 
 ## Version Roadmap
 
-- **v0.4**（Current dev）：项目级 Skill 管理与同步（项目作用域 copy-first、上下文切换器、插件认领到项目、历史项目目标）——设计见 `docs/v0.4/01-project-scope-skills-design.md`。
+- **v0.4**（Current dev）：项目级 Skill 管理与同步（项目作用域 copy-first、上下文切换器、插件认领到项目、历史项目目标；项目子目录按启用 agent 派生）——设计见 `docs/v0.4/01-project-scope-skills-design.md`。
 - **v0.1**（Full）：安装/删除、预览、批量操作、撤销/重做、i18n、主题、设置、自定义 agent —— 已完成。
 - **v0.2**（Full）：来源溯源（git/命令/插件市场）、更新检测与自动更新、异常检测与一键修复、Plugin Skills 分组 —— 已完成。
 - **v0.3**（Current）：package.json 0.3.1。
