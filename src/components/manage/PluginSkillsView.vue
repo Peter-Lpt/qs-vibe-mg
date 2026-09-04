@@ -2,12 +2,18 @@
 import { computed, onMounted, ref } from "vue";
 import { useI18n } from "vue-i18n";
 import { useSkillsStore } from "../../stores/skills";
+import { useProjectsStore } from "../../stores/projects";
+import { useAppStore } from "../../stores/app";
+import { normalizeProjectPath } from "../../composables/useSkillProjectStatus";
 import { useToast } from "../../composables/useToast";
-import type { Skill, SkillSource } from "../../types";
+import type { Skill, SkillSource, SyncTarget } from "../../types";
+import AppDialog from "../common/AppDialog.vue";
 import SkeletonCard from "../common/SkeletonCard.vue";
 
 const { t } = useI18n();
 const skillsStore = useSkillsStore();
+const projectsStore = useProjectsStore();
+const appStore = useAppStore();
 const toast = useToast();
 
 const pluginSkills = ref<Skill[]>([]);
@@ -46,6 +52,58 @@ function toggleShowAdopted() {
 
 function isAdopted(skill: Skill): boolean {
   return skill.adopted === true;
+}
+
+// ── v0.4 M3：项目部署状态 + 认领到项目（§7.2 / 评审 P1-3） ─────
+const scopeRoot = computed(() => appStore.scopeRoot);
+const scopeRootName = computed(() =>
+  scopeRoot.value ? rootDisplayName(scopeRoot.value) : ""
+);
+
+/** 后端 PROJECT_SKILL_SUBDIRS 的前端镜像（解析 project_deployments 元素依赖，改动需同步） */
+const PROJECT_SKILL_SUBDIRS = [
+  ".claude/skills",
+  ".agents/skills",
+  ".codex/skills",
+  ".github/skills",
+  "skills",
+];
+
+function deploymentCount(skill: Skill): number {
+  return skill.project_deployments?.length ?? 0;
+}
+
+/** 已认领/分发到任意项目 → 默认视图排除（重复认领到同位置会撞后端 D4 同名冲突） */
+function isDeployedToProject(skill: Skill): boolean {
+  return deploymentCount(skill) > 0;
+}
+
+/** root 显示名 = 路径最后一段（root 为配置原样字符串，可能含 ~） */
+function rootDisplayName(root: string): string {
+  const parts = normalizeProjectPath(root).split("/").filter(Boolean);
+  return parts[parts.length - 1] || root;
+}
+
+/** 拆解 project_deployments 元素 `${root}/${subdir}`（subdir 自身含 /，按已知白名单后缀匹配） */
+function splitDeployment(dep: string): { root: string; subdir: string } {
+  const norm = normalizeProjectPath(dep);
+  for (const subdir of PROJECT_SKILL_SUBDIRS) {
+    if (norm.endsWith("/" + subdir)) {
+      return { root: norm.slice(0, norm.length - subdir.length - 1), subdir };
+    }
+  }
+  const i = norm.lastIndexOf("/");
+  return i > 0 ? { root: norm.slice(0, i), subdir: norm.slice(i + 1) } : { root: "", subdir: norm };
+}
+
+/** 已部署徽章 tooltip：逐行列出全部部署位置（root 显示 basename） */
+function deploymentTooltip(skill: Skill): string {
+  return (skill.project_deployments ?? [])
+    .map((dep) => {
+      const { root, subdir } = splitDeployment(dep);
+      return `${rootDisplayName(root)}/${subdir}`;
+    })
+    .join("\n");
 }
 
 // ── 插件身份解析 ─────────────────────────────────────────────
@@ -166,7 +224,9 @@ const vendorStats = computed(() =>
 const filteredSkills = computed(() => {
   let list = pluginSkills.value;
   if (!showAdopted.value) {
-    list = list.filter((s) => !isAdopted(s));
+    // 默认视图排除：已认领（在库）或已认领/分发到项目的项（评审 P1-3：
+    // 已部署项若仍当未认领展示，重复认领到同位置会撞后端 D4 同名冲突）
+    list = list.filter((s) => !isAdopted(s) && !isDeployedToProject(s));
   }
   const query = searchQuery.value.trim().toLowerCase();
   if (!query) return list;
@@ -182,8 +242,9 @@ const filteredSkills = computed(() => {
   });
 });
 
+// 默认视图被隐藏的项 = 排除口径命中（已认领 或 已部署项目），决定眼睛按钮是否出现
 const adoptedHiddenCount = computed(
-  () => pluginSkills.value.filter((s) => isAdopted(s)).length
+  () => pluginSkills.value.filter((s) => isAdopted(s) || isDeployedToProject(s)).length
 );
 
 // 搜索时强制全展开，让命中项直接可见；清空后恢复记忆的折叠状态
@@ -306,17 +367,152 @@ async function handleAdopt(skillId: string) {
     await skillsStore.adoptPluginSkill(skillId);
     toast.show(t("plugins.adopt_success"), "success");
     // 默认隐藏已认领：直接从本地列表移除；若当前处于「显示已认领」模式则保留并刷新状态
-    if (!showAdopted.value) {
-      pluginSkills.value = pluginSkills.value.filter((s) => s.id !== skillId);
-      const nonEmptyGroups = new Set(vendorSections.value.flatMap((s) => s.groups.map((g) => g.key)));
-      expandedGroups.value = new Set([...expandedGroups.value].filter((k) => nonEmptyGroups.has(k)));
-    } else {
-      const updated = await skillsStore.fetchPluginSkills();
-      pluginSkills.value = updated;
-    }
+    await removeAdoptedRow(skillId);
   } catch (e: unknown) {
     toast.show(String(e), "error");
   }
+}
+
+/** 认领成功后的列表收敛：默认视图本地移除该行并清理空展开；展开模式重拉全量 */
+async function removeAdoptedRow(skillId: string) {
+  if (!showAdopted.value) {
+    pluginSkills.value = pluginSkills.value.filter((s) => s.id !== skillId);
+    const nonEmptyGroups = new Set(vendorSections.value.flatMap((s) => s.groups.map((g) => g.key)));
+    expandedGroups.value = new Set([...expandedGroups.value].filter((k) => nonEmptyGroups.has(k)));
+  } else {
+    const updated = await skillsStore.fetchPluginSkills();
+    pluginSkills.value = updated;
+  }
+}
+
+// ── 认领 split：菜单 + 项目位置选择器 ─────────────────────────
+const busy = ref(false);
+const openMenuSkillId = ref<string | null>(null);
+
+function toggleAdoptMenu(skillId: string) {
+  openMenuSkillId.value = openMenuSkillId.value === skillId ? null : skillId;
+}
+
+function closeAdoptMenu() {
+  openMenuSkillId.value = null;
+}
+
+/** 项目上下文菜单项：认领到库（主路径让位给当前项目，库降为次级项） */
+function menuAdoptToLibrary(skill: Skill) {
+  closeAdoptMenu();
+  handleAdopt(skill.id);
+}
+
+interface AdoptPickerState {
+  /** global = 选 root+subdir（显式选择，不记忆）；scope = 当前项目根下选 subdir（选后记忆，§7.6） */
+  mode: "global" | "scope";
+  skill: Skill;
+}
+
+const picker = ref<AdoptPickerState | null>(null);
+const pickerSel = ref<{ root: string; subdir: string } | null>(null);
+
+const pickerTargetGroups = computed(() => {
+  const groups = projectsStore.listTargets;
+  if (picker.value?.mode !== "scope") return groups;
+  const root = scopeRoot.value ?? "";
+  return groups.filter((g) => g.root === root);
+});
+
+function isPickerRowSelected(root: string, subdir: string): boolean {
+  return !!pickerSel.value && pickerSel.value.root === root && pickerSel.value.subdir === subdir;
+}
+
+async function openAdoptPicker(skill: Skill, mode: "global" | "scope") {
+  closeAdoptMenu();
+  pickerSel.value = null;
+  picker.value = { mode, skill };
+  // 「将创建」候选依赖 includeMissing=true：store 无数据时补拉一次
+  if (projectsStore.targets.length === 0 && !projectsStore.loading) {
+    await projectsStore.fetchTargets(true);
+  }
+  const firstExisting = pickerTargetGroups.value.flatMap((g) => g.targets).find((tg) => tg.exists);
+  pickerSel.value = firstExisting
+    ? { root: firstExisting.root, subdir: firstExisting.subdir }
+    : null;
+}
+
+async function confirmAdoptPicker() {
+  const p = picker.value;
+  const sel = pickerSel.value;
+  if (!p || !sel) return;
+  picker.value = null;
+  if (p.mode === "scope") {
+    // §7.6：让用户选一次后记忆为该项目根默认子目录；记忆失败不阻塞认领本身
+    try {
+      await skillsStore.setProjectSubdirDefault(sel.root, sel.subdir);
+    } catch {
+      // 静默，与 ProjectWorkspace.rememberSubdir 同口径
+    }
+  }
+  await adoptToProject(p.skill, sel.root, sel.subdir);
+}
+
+/** 认领到项目位置（D4：项目处已存在同名 → 后端中文错误，toast 展示，文案含改认领到库引导） */
+async function adoptToProject(skill: Skill, root: string, subdir: string) {
+  if (busy.value) return;
+  busy.value = true;
+  try {
+    const target: SyncTarget = { kind: "project", root, subdir };
+    await skillsStore.adoptPluginSkill(skill.id, target);
+    toast.show(
+      t("plugins.adopt_to_project_success", {
+        name: skill.name || skill.id,
+        project: rootDisplayName(root),
+      }),
+      "success"
+    );
+    // 认领到项目后该 item 已部署 → 默认视图排除（与认领到库同收敛路径）
+    await removeAdoptedRow(skill.id);
+  } catch (e: unknown) {
+    toast.show(String(e), "error");
+  } finally {
+    busy.value = false;
+  }
+}
+
+/**
+ * 项目上下文主按钮（§7.6 子目录隐式解析）：
+ * ① 该 root 下此技能已存在的子目录 → ② 唯一已存在子目录 → ③ 记忆默认 subdir → ④ 弹选择器选一次并记忆
+ */
+async function handleAdoptScope(skill: Skill) {
+  const root = scopeRoot.value;
+  if (!root || busy.value) return;
+  if (projectsStore.targets.length === 0 && !projectsStore.loading) {
+    await projectsStore.fetchTargets(true);
+  }
+  const targets = projectsStore.targetsForRoot(root);
+  // ① 该技能在此 root 已有副本的位置（project_deployments 元素 = `${root}/${subdir}`，root 配置原样）
+  const prefix = normalizeProjectPath(root).replace(/\/+$/, "") + "/";
+  const hit = (skill.project_deployments ?? [])
+    .map((d) => normalizeProjectPath(d))
+    .find((d) => d.startsWith(prefix) && d.length > prefix.length);
+  if (hit) {
+    await adoptToProject(skill, root, hit.slice(prefix.length));
+    return;
+  }
+  // ② 项目仅有一个已存在技能子目录
+  const existing = targets.filter((t) => t.exists);
+  if (existing.length === 1) {
+    await adoptToProject(skill, root, existing[0].subdir);
+    return;
+  }
+  // ③ 记忆默认子目录（后端落 key 前做 trim + 斜杠归一，双 key 兜底——对齐 InstallDialog）
+  const defaults = appStore.config?.project_subdir_defaults;
+  const def = defaults
+    ? defaults[root] ?? defaults[root.trim().replace(/\\/g, "/")]
+    : undefined;
+  if (def) {
+    await adoptToProject(skill, root, def);
+    return;
+  }
+  // ④ 解析不出 → 弹子目录选择器，用户选一次并记忆
+  await openAdoptPicker(skill, "scope");
 }
 
 // 手动检查已认领的 plugin skills 是否有更新（强制刷新，忽略 TTL）
@@ -578,6 +774,15 @@ onMounted(() => {
                   >
                     {{ t("manage.status_plugin") }}
                   </span>
+                  <!-- 已部署项目徽章：tooltip 逐行列出全部 {root}/{subdir} 位置 -->
+                  <span
+                    v-if="isDeployedToProject(skill)"
+                    class="text-[10px] px-1.5 py-0.5 rounded font-medium shrink-0 cursor-help"
+                    style="background: var(--c-info-light, rgba(59, 130, 246, 0.15)); color: var(--c-info, #3b82f6);"
+                    :title="deploymentTooltip(skill)"
+                  >
+                    {{ t("projects.adoptedToProjectsBadge", { name: deploymentCount(skill) }) }}
+                  </span>
                   <!-- 更新可用状态 -->
                   <span
                     v-if="isAdopted(skill) && updateResults[skill.id]?.available"
@@ -597,16 +802,57 @@ onMounted(() => {
                     <TriangleAlert :size="10" />
                     {{ t("manage.status_update_error") }}
                   </span>
-                  <button
-                    v-if="!isAdopted(skill)"
-                    class="h-6 px-2 flex items-center justify-center rounded cursor-pointer transition-colors text-[10px] font-medium shrink-0 hover:brightness-110"
-                    style="background: var(--c-plugin-light, rgba(139, 92, 246, 0.15)); color: var(--c-plugin, #8b5cf6);"
-                    :title="t('plugins.adopt_to_library')"
-                    @click.stop="handleAdopt(skill.id)"
-                  >
-                    <DownloadCloud :size="12" class="mr-1" />
-                    {{ t("plugins.adopt") }}
-                  </button>
+                  <!-- 认领 split：全局=「认领」到库（现状不变）+菜单「认领到项目…」；
+                       项目上下文=主按钮直接认领到当前项目（§7.6 隐式解析）+菜单「认领到库…」 -->
+                  <div v-if="!isAdopted(skill)" class="relative flex shrink-0 items-center">
+                    <button
+                      class="h-6 pl-2 pr-2 flex items-center justify-center rounded cursor-pointer transition-colors text-[10px] font-medium shrink-0 hover:brightness-110 disabled:opacity-50 disabled:cursor-not-allowed"
+                      style="background: var(--c-plugin-light, rgba(139, 92, 246, 0.15)); color: var(--c-plugin, #8b5cf6); border-top-right-radius: 0; border-bottom-right-radius: 0;"
+                      :title="scopeRoot ? t('plugins.adopt_to_project_scope', { name: scopeRootName }) : t('plugins.adopt_to_library')"
+                      :disabled="!!scopeRoot && busy"
+                      @click.stop="scopeRoot ? handleAdoptScope(skill) : handleAdopt(skill.id)"
+                    >
+                      <DownloadCloud :size="12" class="mr-1" />
+                      {{ scopeRoot ? t("plugins.adopt_to_project_scope", { name: scopeRootName }) : t("plugins.adopt") }}
+                    </button>
+                    <button
+                      type="button"
+                      class="h-6 w-4.5 flex items-center justify-center cursor-pointer transition-colors hover:brightness-110"
+                      style="background: var(--c-plugin-light, rgba(139, 92, 246, 0.15)); color: var(--c-plugin, #8b5cf6); box-shadow: inset 1px 0 0 rgba(139, 92, 246, 0.35); border-top-left-radius: 0; border-bottom-left-radius: 0;"
+                      :aria-expanded="openMenuSkillId === skill.id"
+                      @click.stop="toggleAdoptMenu(skill.id)"
+                    >
+                      <ChevronDown :size="11" />
+                    </button>
+                    <template v-if="openMenuSkillId === skill.id">
+                      <div class="fixed inset-0 z-20" @click="closeAdoptMenu()"></div>
+                      <div
+                        class="absolute right-0 top-full z-30 mt-1 min-w-[10rem] rounded-md border py-1 shadow-lg"
+                        style="background: var(--c-surface); border-color: var(--c-border);"
+                      >
+                        <button
+                          v-if="!scopeRoot"
+                          type="button"
+                          class="flex w-full items-center gap-2 px-3 py-1.5 text-left text-[11px] cursor-pointer hover:bg-[var(--c-surface-hover)]"
+                          style="color: var(--c-text);"
+                          @click.stop="openAdoptPicker(skill, 'global')"
+                        >
+                          <FolderTree :size="12" style="color: var(--c-plugin, #8b5cf6);" />
+                          {{ t("plugins.adopt_to_project_menu") }}
+                        </button>
+                        <button
+                          v-else
+                          type="button"
+                          class="flex w-full items-center gap-2 px-3 py-1.5 text-left text-[11px] cursor-pointer hover:bg-[var(--c-surface-hover)]"
+                          style="color: var(--c-text);"
+                          @click.stop="menuAdoptToLibrary(skill)"
+                        >
+                          <DownloadCloud :size="12" style="color: var(--c-plugin, #8b5cf6);" />
+                          {{ t("plugins.adopt_to_library_menu") }}
+                        </button>
+                      </div>
+                    </template>
+                  </div>
                   <!-- 更新按钮（已认领且有更新可用时显示） -->
                   <button
                     v-if="isAdopted(skill) && updateResults[skill.id]?.available && getMarketplaceName(skill)"
@@ -629,6 +875,86 @@ onMounted(() => {
         </div>
       </section>
     </template>
+
+    <!-- 认领到项目选择器：global = 选 root+subdir（不记忆）；scope = 项目根下选子目录（选后记忆，§7.6） -->
+    <AppDialog
+      v-if="picker"
+      :title="picker?.mode === 'scope' ? t('plugins.pick_subdir_title') : t('projects.adoptToProject')"
+      size="sm"
+      @close="picker = null"
+    >
+      <div class="space-y-3">
+        <p class="text-[11px] leading-relaxed" style="color: var(--c-text-secondary);">
+          {{ t("plugins.adopt_picker_hint") }}
+        </p>
+        <div v-if="pickerTargetGroups.length === 0">
+          <p v-if="projectsStore.loading" class="text-[11px]" style="color: var(--c-text-secondary);">…</p>
+          <template v-else>
+            <p class="text-[12px]" style="color: var(--c-text-secondary);">{{ t("projects.noTargets") }}</p>
+            <p class="mt-1 text-[11px]" style="color: var(--c-text-tertiary);">{{ t("projects.noTargetsHint") }}</p>
+          </template>
+        </div>
+        <div v-for="group in pickerTargetGroups" :key="group.root" class="space-y-1">
+          <div class="flex items-center gap-1.5 px-1 pt-1">
+            <Folder :size="12" style="color: var(--c-text-secondary);" />
+            <span class="text-[11px] font-semibold" style="color: var(--c-text-strong);" :title="group.root">
+              {{ rootDisplayName(group.root) }}
+            </span>
+          </div>
+          <button
+            v-for="tg in group.targets"
+            :key="tg.root + '/' + tg.subdir"
+            type="button"
+            class="flex w-full items-center gap-2 rounded-md border px-2.5 py-1.5 text-left cursor-pointer transition-colors hover:bg-[var(--c-surface-hover)]"
+            :style="isPickerRowSelected(tg.root, tg.subdir)
+              ? { background: 'var(--c-primary-light)', borderColor: 'var(--c-primary)' }
+              : { borderColor: 'var(--c-border)' }"
+            @click="pickerSel = { root: tg.root, subdir: tg.subdir }"
+          >
+            <span
+              class="flex h-3.5 w-3.5 shrink-0 items-center justify-center rounded-full border"
+              :style="isPickerRowSelected(tg.root, tg.subdir)
+                ? { borderColor: 'var(--c-primary)', color: 'var(--c-primary)' }
+                : { borderColor: 'var(--c-border)' }"
+            >
+              <Check v-if="isPickerRowSelected(tg.root, tg.subdir)" :size="9" />
+            </span>
+            <span class="font-mono text-[11px]" style="color: var(--c-text);">{{ tg.subdir }}</span>
+            <span
+              v-if="!tg.exists"
+              class="ml-auto rounded px-1.5 py-0.5 text-[9px] font-medium"
+              style="background: var(--c-warning-light, rgba(234, 179, 8, 0.15)); color: var(--c-warning, #eab308);"
+            >
+              {{ t("plugins.will_create_tag") }}
+            </span>
+            <span v-else class="ml-auto text-[10px]" style="color: var(--c-text-secondary);">
+              {{ t("projects.skillCount", { count: tg.skill_count }) }}
+            </span>
+          </button>
+        </div>
+      </div>
+      <template #footer>
+        <div class="flex w-full items-center justify-end gap-2">
+          <button
+            type="button"
+            class="rounded-md border px-3 py-1.5 text-xs cursor-pointer hover:bg-[var(--c-surface-hover)]"
+            style="border-color: var(--c-border); color: var(--c-text-secondary);"
+            @click="picker = null"
+          >
+            {{ t("common.cancel") }}
+          </button>
+          <button
+            type="button"
+            class="rounded-md px-3 py-1.5 text-xs font-medium cursor-pointer disabled:opacity-50 disabled:cursor-not-allowed hover:brightness-110"
+            style="background: var(--c-primary); color: white;"
+            :disabled="!pickerSel || busy || (picker?.mode === 'scope' && !scopeRoot)"
+            @click="confirmAdoptPicker"
+          >
+            {{ t("common.confirm") }}
+          </button>
+        </div>
+      </template>
+    </AppDialog>
   </div>
 </template>
 

@@ -41,7 +41,8 @@ $env:CARGO_HOME = "D:\environment\rust\.cargo"
 - `src/App.vue`：应用外壳。两个主 Tab：`manage`（技能工作区）与 `history`（撤销/重做）；`SettingsPage` 以浮层形式弹出。挂载时依次 `appStore.init()` → `fetchAgents()` → `fetchSkills()` → `fetchHistory()`。全局快捷键：Ctrl+1/2 切 Tab；在 history Tab 内 Ctrl+Z 撤销、Ctrl+Shift+Z 重做。
 
 **状态层（Pinia stores，`src/stores/`）—— 所有后端调用都经 store，组件不直接 invoke**
-- `skills.ts`：技能列表/搜索/仪表盘/问题检测；链接管理 `createLink`/`removeLink`/`detachKeepLocalCopy`/`removeAgentSkillCopy`；安装 `installSkill`/`installSkillFromSource`（folder/git/command 三种来源）/更新 `updateSkill`/更新检查 `checkSkillUpdate`/`checkAllSkillUpdates`/删除 `deleteSkill`/预览 `previewSkill`/`previewSkillAtPath`；同步 `syncToVibe`/`relink`/`replaceWithLibrary`/`batchSkillAction`。变更后自动 `refreshSkills()` + `fetchAgents()`。
+- `projects.ts`：v0.4 项目目标缓存（`list_project_targets`）+ 项目动作封装（分发/并入/摘链/移除/批量/setSubdirDefault）。
+- `skills.ts`：技能列表/搜索/仪表盘/问题检测；`installSkillFromSource`/`adoptPluginSkill` 支持 `target`（v0.4，None=现状装库/认领库）；链接管理 `createLink`/`removeLink`/`detachKeepLocalCopy`/`removeAgentSkillCopy`；安装 `installSkill`/`installSkillFromSource`（folder/git/command 三种来源）/更新 `updateSkill`/更新检查 `checkSkillUpdate`/`checkAllSkillUpdates`/删除 `deleteSkill`/预览 `previewSkill`/`previewSkillAtPath`；同步 `syncToVibe`/`relink`/`replaceWithLibrary`/`batchSkillAction`。变更后自动 `refreshSkills()` + `fetchAgents()`。
 - `agents.ts`：`listAgents`/`addCustomAgent`/`updateAgent`/`removeCustomAgent`/`getSkillsTree`。
 - `history.ts`：`getHistory`/`undo`/`redo`（含 by_id 版本）/`clearHistory`；`updateUndoRedoState()`。
 - `app.ts`：当前 Tab、locale、主题、`showSettings`、`init()`。
@@ -49,13 +50,14 @@ $env:CARGO_HOME = "D:\environment\rust\.cargo"
 **组件层（`src/components/`）**
 - `layout/`：`AppLayout`（外壳 + 主题 CSS 变量）、`AppSidebar`（左侧导航）。
 - `manage/`（核心工作区）：
+  - `ProjectWorkspace.vue`：v0.4 项目工作区（项目上下文主界面：列表隔离、六态徽章+状态驱动动作、可从库分发分区、隐式目标批量、子目录解析与记忆）
   - `SkillsView.vue`：主组合视图——顶部统计卡、筛选中心（关键词防抖、排序、按问题/状态/来源/Agent 分面，逻辑在 `manageFilters.ts`）、`IssueRepairPanel`（冲突/断链/重复修复入口）、技能列表 `SkillRow`（可展开为 `SkillDetail`）、底部批量操作条、`InstallDialog`、回到顶部。
   - `PluginSkillsView.vue`：Plugin 技能独立视图（认领/更新/启用状态）。
 - `history/`：`HistoryTab.vue`（撤销/重做时间线）。
 - `settings/`：`SettingsPage.vue`（含内联的自定义 Agent 增删改）。
 - `common/`：`ConfirmDialog`、`EmptyState`、`SkeletonCard`、`ToastContainer`。
 
-**组合式函数（`src/composables/`）**：`useToast`（轻提示）、`useSkillActions`、`useSkillAgentStatus`、`skillActionRegistry`（动作注册表）、`useBatchActions`(意图驱动批量)、`useSmartViews`（侧边栏视图注册表）、`useEscapeKey`（Esc 栈式管理：后开先关）。
+**组合式函数（`src/composables/`）**：`useToast`（轻提示）、`useSkillActions`、`useSkillAgentStatus`、`useSkillProjectStatus`（v0.4 项目六态纯函数集：`getProjectStatuses`/`actionsFor`/`projectSourceFor`，与 agent 矩阵平行、不混入批量意图）、`skillActionRegistry`（动作注册表）、`useBatchActions`(意图驱动批量)、`useSmartViews`（侧边栏视图注册表）、`useEscapeKey`（Esc 栈式管理：后开先关）。
 
 **i18n / 类型**：`src/i18n.ts` + `src/locales/{zh,en,zh-TW}.json`（所有 UI 文案入 i18n）；`src/types/index.ts` 为共享 TS 接口。
 
@@ -65,7 +67,7 @@ $env:CARGO_HOME = "D:\environment\rust\.cargo"
 
 **技术栈**：Tauri 2、serde / serde_yaml（SKILL.md 解析）、sha2（目录哈希）、uuid（历史 ID）、thiserror 风格 `VibeError`、tracing + tracing-appender（日志写入 `%LOCALAPPDATA%/qs-vibe-mg/logs/app.log`，不进仓库）、dirs。
 
-**命令注册（`lib.rs`）**：36 个 `#[tauri::command]`，分 5 个模块（`invoke_handler!` 中注册；`install_skill`、镜像同步四命令、`add_custom_agent`、`undo`/`redo` 等历史遗留命令保留实现但不再注册）。`init_logger()` 用按天滚动的文件日志。
+**命令注册（`lib.rs`）**：43 个 `#[tauri::command]`，分 5 个模块（`invoke_handler!` 中注册；`install_skill`、镜像同步四命令、`add_custom_agent`、`undo`/`redo` 等历史遗留命令保留实现但不再注册）。`init_logger()` 用按天滚动的文件日志。
 
 **命令模块（`commands/`）**
 - `skills.rs`：
@@ -76,25 +78,30 @@ $env:CARGO_HOME = "D:\environment\rust\.cargo"
   - `update_skill` —— git 来源 `git pull --ff-only`（冲突时要求 force），命令来源执行 `update_command`；更新前快照到 `.trash/pre-update/` 并记录 `Update` 历史（undo 可回滚更新前内容）。
   - `delete_library_skill` —— 先快照到 `.trash/` 再删除，并清理各 agent 上的链接。
   - `detect_issues`；`load_update_checks`（读取上次落盘的更新检测结果）。
+- `project.rs`（v0.4 项目作用域，核心新增）：`list_project_targets`（config.project_roots × PROJECT_SKILL_SUBDIRS 只读派生，不进配置/agents）；`sync_library_to_project`（copy-first 分发/更新：mode 默认取 `project_deploy_mode_default`，项目 symlink 禁 junction 回退，漂移需 force、先快照 `.trash/project-deploys/`，幂等显式返回）；`adopt_project_skill_to_library`（并入库默认保留项目文件；link_mode=并入并转链单一历史变体；库位为链接时拒绝 force 覆盖——reference 安装保护）；`detach_project_link`（摘链回独立副本）；`batch_project_link_action`（deploy/import/detach/remove 单技能×多目标，无 force）；`remove_project_copy`。历史条目以 `target_root`/`target_subdir` 结构化字段承载项目目标（agent_id 保持 agent 专用）。
 - `sync.rs`（符号链接管理，核心）：
   - 链接方向 **vibe→agent**：`create_link` / `remove_link` 在 `agent_dir/{skill}` 创建/移除指向 `~/.vibe-skills/{skill}` 的链接；`detach_keep_local_copy` 断开链接但保留本地副本；`remove_agent_skill_copy` 删除 agent 本地副本（进 trash）。
   - 镜像方向 **agent→vibe**（遗留，已注销）：`sync_agent_to_vibe` / `sync_category_to_vibe` / `remove_sync` / `remove_sync_skills` 曾在 `~/.vibe-skills/{agent_id}/` 下建镜像 symlink；前端零调用，实现保留但不再注册（镜像同步类操作不进 undo 链）。
+  - **v0.4 LinkTarget 收敛**：`link_skill`/`unlink_skill`/`resolve_target_skill_path`（原 resolve_agent_skill_path）/`sync_to_vibe_impl`/`relink_impl`/`replace_with_library_impl` 的参数从 `&Agent` 收敛为 `&LinkTarget{skills_dir,id,scope}`（`models/sync.rs`）；项目目标经 `utils/target.rs` 沙箱后复用同一实现；`detach_keep_local_copy`/`remove_agent_skill_copy` 保持 agent 专属语义。
   - 单技能整理：`sync_to_vibe`（把 agent 副本并入库并改指库的 symlink，批量路径 force=false 诚实失败）、`relink`、`replace_with_library`；`batch_link` / `batch_unlink` / `batch_skill_action`（同一 skill 对多 agent 批量操作，每个 agent 记独立历史）。
 - `agents.rs`：`list_agents` / `add_custom_agent_with_options` / `update_agent` / `remove_custom_agent`。
 - `history.rs`：`get_history` / `undo_by_id` / `redo_by_id` / `clear_history`。
 - `config.rs`：`get_config` / `suggest_project_roots` / `update_config` / `set_vibe_skills_path`。
 
-**数据模型（`models/`）**：`skill.rs`（`Skill`、`SkillSource`、`ConflictType`、`SkillIssue`）、`agent.rs`（`Agent`）、`history.rs`（`HistoryAction`）、`origin.rs`（`SkillOrigin` 溯源记录）、`sync.rs`（`SyncResult`）。
+**数据模型（`models/`）**：`skill.rs`（`Skill`（v0.4 增 `project_deployments`）、`SkillSource`、`ConflictType`、`SkillIssue`）、`agent.rs`（`Agent`）、`history.rs`（`HistoryAction`；v0.4 增 InstallToProject/UpdateProjectCopy/ImportProjectLinked/Unknown + 条目字段 target_root/target_subdir）、`origin.rs`（`SkillOrigin` 溯源记录）、`sync.rs`（`SyncResult`；v0.4 增 `LinkTarget`/`SyncTarget`/`ProjectTarget`/`OpReport`/`ProjectTargetRef`）。
+
+**项目作用域关键语义（v0.4）**：copy-first——分发默认复制副本（git 友好）、漂移按哈希检测（`hash.rs` 忽略 `.git`/`.vibe-origin*` 是幂等地基，注释钉死）；并入库默认保留项目文件；**项目目录内不写任何 vibe 状态文件**（溯源只在库内与历史）；`list_skills` 的 `has_conflict` 口径剔除 project 来源（D7：项目漂移走项目状态面六态：未部署/副本一致/副本已漂移/仅项目存在/已转为链接/链接已失效）；项目 symlink 会被扫描（is_symlink 来源）；前端上下文切换器（全局｜项目）为纯前端层（`app store.scopeContext` + `ProjectWorkspace.vue`）。
 
 **解析（`parsers/`）**：`skill_md.rs` 解析 SKILL.md 的 YAML frontmatter（`name`、`description`，可选 `license`/`compatibility`/`metadata`）。
 
 **工具（`utils/`）**
-- `path.rs`：`~` 展开、`vibe_skills_dir()`；`validate_skill_id`（skill_id 纯名段校验，所有路径拼接命令与 undo 回放必须前置调用）、`validate_git_url`（scheme 白名单 + 拒绝 `ext::` 传输器）、`validate_relative_segment`、`PROJECT_SKILL_SUBDIRS` 常量。
+- `path.rs`：`~` 展开、`vibe_skills_dir()`（测试注入点 env `QS_VIBE_SKILLS_DIR`）；`validate_skill_id`（skill_id 纯名段校验，所有路径拼接命令与 undo 回放必须前置调用）、`validate_git_url`（scheme 白名单 + 拒绝 `ext::` 传输器）、`validate_relative_segment`、`PROJECT_SKILL_SUBDIRS` 常量。
 - `config.rs`：读写 `.vibe-config.json`；从配置构建 agents；`scan_linked_skills`、`project_skill_roots`、`suggest_project_roots`（带缓存与 `invalidate_agents_cache`）。
 - `fs.rs`：跨平台 symlink（`create_symlink_with_report`、`remove_symlink`、`is_link`、`read_link_target`、`copy_dir_all`/`copy_skill_dir_all`、`clear_skill_dir_contents`、`detach_link_keep_copy`、`is_path_within` 路径守卫）。
 - `hash.rs`：目录 SHA-256 哈希 + 哈希缓存（`.hash-cache`，性能优化，避免重复读文件）。
 - `origin.rs`：来源溯源——`SkillOrigin` 的 probe/read/write，`GitProbe`（remote_url/commit/branch），`trust_level`/`update_status` 推断，`build_*_origin`，git fetch/pull 命令，`normalize_source_method`（git / local-folder / npm / npx / marketplace）。
-- `history.rs`：`record_action`（含 with_skills / with_source 变体）、undo/redo 实现。
+- `history.rs`：`record_action`（含 with_skills / with_source 变体；v0.4 `record_action_for_project` 携带 target_root/target_subdir）、undo/redo 实现（`resolve_target` 优先结构化字段、遗留 `project:` 前缀兜底反解；`validate_entry_paths` 绝对路径经目标沙箱放行——修复现网绝对路径 Link/Unlink undo 必报错 bug；新回放分支 InstallToProject/UpdateProjectCopy/ImportProjectLinked + `Unknown` 容错变体）。
+- `target.rs`（v0.4 新增）：项目同步目标解析层——`configured_project_roots`、`resolve_project_target`（root ∈ 配置 + subdir ∈ 白名单 + normalize/expand 精确匹配）、`is_within_any_configured_project`（回放沙箱，尽力 canonical）、遗留 `project:{root}` 反解。
 - `datetime.rs`：ISO 8601 / chrono 格式化。
 
 **错误**：`errors.rs` 的 `VibeError` 枚举，自定义 `Serialize` 实现序列化为字符串传给前端。
@@ -141,6 +148,7 @@ $env:CARGO_HOME = "D:\environment\rust\.cargo"
 
 ## Version Roadmap
 
+- **v0.4**（Current dev）：项目级 Skill 管理与同步（项目作用域 copy-first、上下文切换器、插件认领到项目、历史项目目标）——设计见 `docs/v0.4/01-project-scope-skills-design.md`。
 - **v0.1**（Full）：安装/删除、预览、批量操作、撤销/重做、i18n、主题、设置、自定义 agent —— 已完成。
 - **v0.2**（Full）：来源溯源（git/命令/插件市场）、更新检测与自动更新、异常检测与一键修复、Plugin Skills 分组 —— 已完成。
 - **v0.3**（Current）：package.json 0.3.1。
@@ -151,4 +159,5 @@ $env:CARGO_HOME = "D:\environment\rust\.cargo"
 - `docs/01-dev-environment.md` —— 环境搭建
 - `docs/02-modules.md` —— 模块路线图
 - `docs/03-requirements.md` —— v0.1 需求清单（R01-R21）
+- `docs/v0.4/01-project-scope-skills-design.md` —— v0.4 项目级 Skill 设计（v1.3 + 实现偏离记录）
 - `docs/v0.1/01-plan.md`、`docs/v0.0/01-plan.md` —— 各版本计划

@@ -1,10 +1,48 @@
 import { defineStore } from "pinia";
-import { ref } from "vue";
+import { computed, ref } from "vue";
 import { invoke } from "@tauri-apps/api/core";
 import type { AppConfig, ProjectRootSuggestion, SmartViewId, ViewId } from "../types";
 
 export type ThemeMode = "system" | "light" | "dark";
 export type Locale = "zh" | "en" | "zh-TW";
+
+/** v0.4（§6.3/D1）：库→项目分发的默认方式，白名单与后端 update_config 一致 */
+export type ProjectDeployMode = "copy" | "symlink";
+
+/** updateProjectRoots 的回执：作用域是否因根被移除而回落全局 */
+export interface ProjectRootsUpdateResult {
+  scopeFellBack: boolean;
+}
+
+/**
+ * v0.4（D5/D9）：作用域上下文。「全局」= 现状默认体验（完全不变）；
+ * 项目上下文 = 列表只显示该项目技能、所有动作隐式指向当前项目。
+ * 纯前端上下文层——后端零改动（进入项目上下文 = 强制过滤 + 隐式目标）。
+ */
+export type ScopeContext = "global" | { root: string };
+
+const SCOPE_STORAGE_KEY = "vibe-scope-context";
+
+/** 读取持久化的作用域；root 是否有效由 config.project_roots 校验后决定回落 */
+function readStoredScope(): ScopeContext {
+  let raw: string | null = null;
+  try {
+    raw = localStorage.getItem(SCOPE_STORAGE_KEY);
+  } catch {
+    return "global";
+  }
+  if (!raw) return "global";
+  if (raw === "global") return "global";
+  try {
+    const parsed = JSON.parse(raw);
+    if (parsed && typeof parsed.root === "string" && parsed.root.trim()) {
+      return { root: parsed.root };
+    }
+  } catch {
+    /* fall through */
+  }
+  return "global";
+}
 
 export const useAppStore = defineStore("app", () => {
   // 3.2：theme/locale 白名单校验——脏值（手改/旧版残留）会让 applyTheme
@@ -27,6 +65,7 @@ export const useAppStore = defineStore("app", () => {
 
   const theme = ref<ThemeMode>(readStoredTheme());
   const locale = ref<Locale>(readStoredLocale());
+  const scopeContext = ref<ScopeContext>(readStoredScope());
   const resolvedTheme = ref<"light" | "dark">("light");
   const config = ref<AppConfig | null>(null);
   const projectRootSuggestions = ref<ProjectRootSuggestion[]>([]);
@@ -75,6 +114,36 @@ export const useAppStore = defineStore("app", () => {
     } catch {
       // 存储不可用时静默降级（会话内状态仍然生效）
     }
+  }
+
+  function writeScopeStorage(value: string) {
+    persist(SCOPE_STORAGE_KEY, value);
+  }
+
+  function setScopeContext(ctx: ScopeContext) {
+    scopeContext.value = ctx;
+    if (ctx === "global") writeScopeStorage("global");
+    else writeScopeStorage(JSON.stringify({ root: ctx.root }));
+  }
+
+  const isProjectScope = computed(
+    () => typeof scopeContext.value === "object" && scopeContext.value !== null
+  );
+  const scopeRoot = computed(() =>
+    isProjectScope.value ? (scopeContext.value as { root: string }).root : null
+  );
+
+  /**
+   * 项目根被移除时自动回落全局（D5/D9 验收口径）。
+   * 在 fetchConfig / updateProjectRoots 之后调用；配置未加载时不误伤。
+   */
+  function validateScopeContext() {
+    const root = scopeRoot.value;
+    if (!root) return;
+    const roots = config.value?.project_roots ?? [];
+    const norm = (p: string) => p.trim().replace(/\\+/g, "/").replace(/\/+$/, "");
+    const hit = roots.some((r) => norm(r) === norm(root));
+    if (!hit) setScopeContext("global");
   }
 
   function setActiveView(view: ViewId) {
@@ -129,17 +198,63 @@ export const useAppStore = defineStore("app", () => {
 
   async function fetchConfig() {
     config.value = await invoke<AppConfig>("get_config");
+    // v0.4：项目根被移除时作用域自动回落全局（启动与设置保存共用此入口）
+    validateScopeContext();
   }
 
   async function fetchProjectRootSuggestions() {
     projectRootSuggestions.value = await invoke<ProjectRootSuggestion[]>("suggest_project_roots");
   }
 
-  async function updateProjectRoots(projectRoots: string[]) {
+  /**
+   * 评审遗漏-5：项目根配置变更后的联动刷新。
+   * 组件不 invoke，联动全部经 store；projects / skills 用动态 import 规避
+   * app ← projects → skills ← agents 之间可能的模块循环（store 间调用在函数内发生，Pinia 允许）。
+   */
+  async function refreshAfterProjectRootsChange(): Promise<ProjectRootsUpdateResult> {
+    const scopeBefore = scopeRoot.value;
+    try {
+      // ① 配置根变了 → 派生的项目目标列表必须重取（旧列表仍含已移除的根）
+      const { useProjectsStore } = await import("./projects");
+      await useProjectsStore().fetchTargets();
+      // ② 技能列表含 project 来源，根变了结果就变；不阻塞设置页的保存回执
+      const { useSkillsStore } = await import("./skills");
+      void useSkillsStore()
+        .refreshSkills()
+        .catch((e: unknown) => console.error("refreshSkills after roots change failed:", e));
+    } catch (e: unknown) {
+      console.error("Failed to refresh after project roots change:", e);
+    }
+    // ③ config.value 被 update_config 直接替换，这里补一次 fetchConfig 里的同款回落校验：
+    //    当前作用域 root 不在新 roots 里 → 自动回落全局
+    validateScopeContext();
+    return { scopeFellBack: scopeBefore !== null && scopeRoot.value === null };
+  }
+
+  async function updateProjectRoots(projectRoots: string[]): Promise<ProjectRootsUpdateResult> {
     config.value = await invoke<AppConfig>("update_config", {
       projectRoots,
     });
     await fetchProjectRootSuggestions();
+    return await refreshAfterProjectRootsChange();
+  }
+
+  /** v0.4（D1/§7.5）：设置库→项目分发的默认方式（copy 默认 / symlink 高级） */
+  async function updateProjectDeployMode(mode: ProjectDeployMode) {
+    config.value = await invoke<AppConfig>("update_config", {
+      projectDeployModeDefault: mode,
+    });
+  }
+
+  /**
+   * v0.4（§7.6）：设置某个项目根的默认分发子目录；subdir=null 清除该项（回到「选一次并记忆」）。
+   * 键为配置里的 root 原样字符串，后端自行归一（trim + `\` → `/`）。
+   */
+  async function setProjectSubdirDefault(root: string, subdir: string | null) {
+    config.value = await invoke<AppConfig>("set_project_subdir_default", {
+      root,
+      subdir,
+    });
   }
 
   async function updateUiConfig(patch: { autoCheckUpdates?: boolean }) {
@@ -154,6 +269,11 @@ export const useAppStore = defineStore("app", () => {
     resolvedTheme,
     config,
     projectRootSuggestions,
+    scopeContext,
+    isProjectScope,
+    scopeRoot,
+    setScopeContext,
+    validateScopeContext,
     activeView,
     lastSkillsView,
     setActiveView,
@@ -163,6 +283,8 @@ export const useAppStore = defineStore("app", () => {
     fetchConfig,
     fetchProjectRootSuggestions,
     updateProjectRoots,
+    updateProjectDeployMode,
+    setProjectSubdirDefault,
     updateUiConfig,
   };
 });

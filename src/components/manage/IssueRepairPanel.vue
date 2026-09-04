@@ -4,7 +4,7 @@ import { useI18n } from "vue-i18n";
 import type { Agent, Skill } from "../../types";
 import { classifySkillSources } from "./manageFilters";
 
-export type RepairGroupId = "conflict" | "dangling" | "missing_lib" | "linked_elsewhere";
+export type RepairGroupId = "conflict" | "dangling" | "missing_lib" | "project_only" | "linked_elsewhere";
 
 const props = defineProps<{
   skills: Skill[];
@@ -47,6 +47,18 @@ const groups = computed(() => {
       skills: props.skills.filter((skill) => {
         const c = classifySkillSources(skill, props.agents);
         return !c.hasLibrary && c.hasAgent && c.hasProject;
+      }),
+      actionable: true,
+    },
+    {
+      // v0.4（§7.4-3）：仅项目存在的技能——承接「并入库」入口（项目工作区处理）
+      id: "project_only" as const,
+      label: t("manage.repair_project_only"),
+      icon: "FileBox",
+      color: "var(--c-info)",
+      skills: props.skills.filter((skill) => {
+        const c = classifySkillSources(skill, props.agents);
+        return !c.hasLibrary && !c.hasAgent && c.hasProject;
       }),
       actionable: true,
     },

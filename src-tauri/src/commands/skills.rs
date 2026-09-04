@@ -382,7 +382,11 @@ fn adopt_plugin_skill_sync(
         // D4：目标已存在 → 报错拒绝（文案引导改认领到库）
         let dest = lt.skills_dir.join(&skill_id);
         if dest.exists() || vibe_fs::is_link(&dest) {
-            return Err(VibeError::SkillAlreadyExists { skill_id });
+            // D4：目标已存在 → 报错拒绝，文案引导改认领到库（用户拍板的专属话术）
+            return Err(VibeError::Path(format!(
+                "项目位置已存在同名技能 '{}'，认领到项目被拒绝。可先移除项目内副本，或改「认领到库」后再分发/更新收敛",
+                skill_id
+            )));
         }
         if let Some(parent) = dest.parent() {
             fs::create_dir_all(parent)?;

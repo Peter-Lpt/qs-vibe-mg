@@ -12,7 +12,13 @@ import {
   type AgentStatus,
 } from "../../composables/useSkillAgentStatus";
 import { buildIntents, type BatchIntent, type BatchPair } from "../../composables/useBatchActions";
-import type { Skill, Agent, SkillSource } from "../../types";
+import { useProjectsStore } from "../../stores/projects";
+import { useAppStore } from "../../stores/app";
+import {
+  getProjectStatuses,
+  actionLabelKey,
+} from "../../composables/useSkillProjectStatus";
+import type { Skill, Agent, SkillSource, ProjectStatus, ProjectAction } from "../../types";
 import ConfirmDialog from "../common/ConfirmDialog.vue";
 
 const props = defineProps<{
@@ -23,6 +29,8 @@ const props = defineProps<{
 
 const { t } = useI18n();
 const skillsStore = useSkillsStore();
+const projectsStore = useProjectsStore();
+const appStore = useAppStore();
 const toast = useToast();
 const actions = useSkillActions((k, p) => t(k, p as Record<string, unknown>));
 
@@ -53,8 +61,6 @@ const resolvingPlan = ref(false);
 const cleaningDanglingPath = ref<string | null>(null);
 const pendingAgentDelete = ref<SkillSource | null>(null);
 const deletingAgentPath = ref<string | null>(null);
-const pendingProjectDelete = ref<SkillSource | null>(null);
-const deletingProjectPath = ref<string | null>(null);
 const detachingPath = ref<string | null>(null);
 const updatingSkill = ref(false);
 const showMarkdownPreview = ref(false);
@@ -204,7 +210,9 @@ const differentContentSources = computed(() => {
 });
 
 const differentAgentSources = computed(() =>
-  differentContentSources.value.filter((s) => s.from !== "vibe-lib")
+  // v0.4（§7.4-2）：项目来源不参与冲突面板的「替换不同副本」口径——
+  // 项目漂移走项目分区收敛，这里对 project 来源剔除，避免断头路
+  differentContentSources.value.filter((s) => s.from !== "vibe-lib" && !isProjectSource(s))
 );
 
 const agentConflictSources = computed(() =>
@@ -516,25 +524,6 @@ function requestDeleteAgentSource(source: SkillSource) {
   if (canDeleteAgentSource(source)) pendingAgentDelete.value = source;
 }
 
-function requestDeleteProjectSource(source: SkillSource) {
-  if (isProjectSource(source)) pendingProjectDelete.value = source;
-}
-
-async function confirmDeleteProjectSource() {
-  const source = pendingProjectDelete.value;
-  if (!source || deletingProjectPath.value) return;
-  deletingProjectPath.value = source.path;
-  try {
-    await skillsStore.deleteProjectSource(props.skill.id, source.path);
-    toast.show(t("skills.source_deleted", { skill: sourceLabel(source) }), "success");
-    pendingProjectDelete.value = null;
-  } catch (error: unknown) {
-    toast.show(String(error), "error");
-  } finally {
-    deletingProjectPath.value = null;
-  }
-}
-
 async function confirmDeleteAgentSource() {
   const source = pendingAgentDelete.value;
   if (!source || deletingAgentPath.value) return;
@@ -598,7 +587,13 @@ function alignAllToLibrary() {
 
 async function executeConflictResolution() {
   const selected = selectedConflictSource.value;
-  if (!selected || resolvingPlan.value) return;  if ((planWillOverwriteLibrary.value || planWillReplaceDifferentCopies.value) && selected.from !== "vibe-lib") {
+  if (!selected || resolvingPlan.value) return;
+  // 评审 P1-2：project 来源在冲突面板是断头路（Agent not found）——
+  // 拦截并指向项目分区
+  if (isProjectSource(selected)) {
+    toast.show(t("projects.conflictProjectHint"), "info");
+    return;
+  }  if ((planWillOverwriteLibrary.value || planWillReplaceDifferentCopies.value) && selected.from !== "vibe-lib") {
     const agent = selectedConflictAgent.value;
     if (agent) {
       pendingOverwrite.value = {
@@ -773,6 +768,219 @@ async function runSkillIntent(intent: BatchIntent) {
   }
 }
 
+// ── v0.4 项目副本分区（§5.2 六态 + §7.2 落点）───────────────────────────────
+const showProjectSection = computed(
+  () =>
+    (appStore.config?.project_roots?.length ?? 0) > 0 ||
+    props.skill.sources.some((s) => s.source_kind === "project")
+);
+// 直达详情（未经 App 预取路径）时兜底拉一次目标列表
+watch(
+  showProjectSection,
+  (visible) => {
+    if (visible && projectsStore.targets.length === 0 && !projectsStore.loading) {
+      void projectsStore.fetchTargets();
+    }
+  },
+  { immediate: true }
+);
+
+const projectStatuses = computed<ProjectStatus[]>(() =>
+  getProjectStatuses(props.skill, projectsStore.targets)
+);
+
+interface ProjectGroup {
+  root: string;
+  items: ProjectStatus[];
+}
+const projectGroups = computed<ProjectGroup[]>(() => {
+  const groups: ProjectGroup[] = [];
+  for (const st of projectStatuses.value) {
+    let g = groups.find((x) => x.root === st.target.root);
+    if (!g) {
+      g = { root: st.target.root, items: [] };
+      groups.push(g);
+    }
+    g.items.push(st);
+  }
+  return groups;
+});
+
+function rootDisplayName(root: string): string {
+  const parts = root.replace(/\\/g, "/").split("/").filter(Boolean);
+  return parts[parts.length - 1] || root;
+}
+function targetDisplayName(t1: { root: string; subdir: string }): string {
+  return `${rootDisplayName(t1.root)} · ${t1.subdir}`;
+}
+
+const projectBusy = ref("");
+const pendingProjectAction = ref<{ status: ProjectStatus; action: ProjectAction } | null>(null);
+const importLinkMode = ref(false);
+
+function needsProjectConfirm(action: ProjectAction): boolean {
+  return action === "update-copy" || action === "overwrite-library" || action === "remove-copy" || action === "import";
+}
+
+function projectConfirmTitle(action: ProjectAction): string {
+  return t(actionLabelKey(action));
+}
+
+function projectConfirmMessage(status: ProjectStatus, action: ProjectAction): string {
+  const name = props.skill.name || props.skill.id;
+  const path = status.source?.path || status.target.path;
+  const display = targetDisplayName(status.target);
+  switch (action) {
+    case "update-copy":
+      return t("projects.confirmUpdateCopy", { skill: name, name: display });
+    case "overwrite-library":
+      return `${t("projects.confirmOverwriteLibrary", { skill: name, path })}
+${t("projects.confirmOverwriteLibraryForceHint")}`;
+    case "remove-copy":
+      return status.source?.is_symlink
+        ? t("projects.confirmRemoveCopyLink", { skill: name, path })
+        : t("projects.confirmRemoveCopy", { skill: name, path });
+    case "import":
+      return `${t("projects.importKeepFilesHint")}
+${t("projects.copyAutoUpdateHint")}`;
+    default:
+      return "";
+  }
+}
+
+async function runProjectAction(status: ProjectStatus, action: ProjectAction) {
+  const target = { root: status.target.root, subdir: status.target.subdir };
+  const display = targetDisplayName(target);
+  const skillName = props.skill.name || props.skill.id;
+  projectBusy.value = `${status.target.path}#${action}`;
+  try {
+    if (action === "deploy") {
+      const report = await projectsStore.syncLibraryToProject(props.skill.id, target);
+      toast.show(
+        report.idempotent
+          ? t("projects.deployIdempotent", { name: display })
+          : t("projects.deploySuccess", { name: display }),
+        report.idempotent ? "info" : "success"
+      );
+      // symlink 降级/失败信息按实际模式提示（评审遗漏-7：项目行常驻徽章在状态分区）
+      if (report.warning) toast.show(t("projects.deployWarning", { warning: report.warning }), "warning");
+    } else if (action === "update-copy") {
+      const report = await projectsStore.syncLibraryToProject(props.skill.id, target, { force: true });
+      toast.show(
+        report.idempotent
+          ? t("projects.deployIdempotent", { name: display })
+          : t("projects.updateCopySuccess", { name: display }),
+        report.idempotent ? "info" : "success"
+      );
+      if (report.warning) toast.show(t("projects.deployWarning", { warning: report.warning }), "warning");
+    } else if (action === "import") {
+      const linkMode = importLinkMode.value;
+      await projectsStore.adoptProjectToLibrary(props.skill.id, target, { linkMode });
+      toast.show(
+        linkMode
+          ? t("projects.importLinkedSuccess", { name: skillName })
+          : t("projects.importSuccess", { name: skillName }),
+        "success"
+      );
+    } else if (action === "overwrite-library") {
+      await projectsStore.adoptProjectToLibrary(props.skill.id, target, { force: true });
+      toast.show(t("projects.overwriteLibrarySuccess", { name: skillName }), "success");
+    } else if (action === "detach") {
+      await projectsStore.detachProjectLink(props.skill.id, target);
+      toast.show(t("projects.detachSuccess", { name: display }), "success");
+    } else if (action === "remove-copy") {
+      await projectsStore.batchProjectAction(props.skill.id, [target], "remove");
+      toast.show(t("projects.removeCopySuccess", { name: display }), "success");
+    }
+  } catch (e: unknown) {
+    toast.show(String(e), "error");
+  } finally {
+    projectBusy.value = "";
+    pendingProjectAction.value = null;
+    importLinkMode.value = false;
+  }
+}
+
+function onProjectActionClick(status: ProjectStatus, action: ProjectAction) {
+  if (projectBusy.value) return;
+  if (needsProjectConfirm(action)) {
+    pendingProjectAction.value = { status, action };
+    importLinkMode.value = false;
+  } else {
+    void runProjectAction(status, action);
+  }
+}
+
+function projectStatusStyle(state: ProjectStatus["state"]): Record<string, string> {
+  switch (state) {
+    case "match":
+      return { background: "var(--c-success-light)", color: "var(--c-success)" };
+    case "drifted":
+      return { background: "var(--c-warning-light)", color: "var(--c-warning)" };
+    case "broken-link":
+      return { background: "var(--c-danger-light)", color: "var(--c-danger)" };
+    case "linked":
+      return { background: "var(--c-primary-light)", color: "var(--c-primary)" };
+    default:
+      return { background: "var(--c-info-light)", color: "var(--c-info)" };
+  }
+}
+
+function projectActionStyle(action: ProjectAction): Record<string, string> {
+  if (action === "remove-copy") return { background: "var(--c-surface)", color: "var(--c-danger)", border: "1px solid var(--c-border)" };
+  if (action === "overwrite-library") return { background: "var(--c-warning-light)", color: "var(--c-warning)" };
+  if (action === "detach") return { background: "var(--c-surface)", color: "var(--c-text-secondary)", border: "1px solid var(--c-border)" };
+  return { background: "var(--c-primary)", color: "white" };
+}
+
+function projectActionBusy(status: ProjectStatus, action: ProjectAction): boolean {
+  return projectBusy.value === `${status.target.path}#${action}`;
+}
+
+// ── 跨项目分发（§7.3 高级入口）：root × subdir 复选、默认全不选（评审 P0-1） ──
+const showDeployDialog = ref(false);
+const deployTargets = ref<Set<string>>(new Set());
+function targetKey(rootStr: string, sub: string): string {
+  return rootStr + "\u0000" + sub;
+}
+const allProjectTargets = computed(() => projectsStore.targets);
+async function openDeployDialog() {
+  deployTargets.value = new Set();
+  showDeployDialog.value = true;
+  // 「将创建」项也要可选：includeMissing=true 全量刷新
+  await projectsStore.refresh();
+}
+function toggleDeployTarget(key: string) {
+  const next = new Set(deployTargets.value);
+  if (next.has(key)) next.delete(key);
+  else next.add(key);
+  deployTargets.value = next;
+}
+async function executeBatchDeploy() {
+  const out = projectsStore.targets
+    .filter((t) => deployTargets.value.has(targetKey(t.root, t.subdir)))
+    .map((t) => ({ root: t.root, subdir: t.subdir }));
+  if (out.length === 0) return;
+  projectBusy.value = "batch-deploy";
+  try {
+    const result = await projectsStore.batchProjectAction(props.skill.id, out, "deploy");
+    if (result.errors.length > 0) {
+      toast.show(
+        t("manage.batch_result", { success: result.synced_count, error: result.errors.length }) +
+          " | " + result.errors.join(" | "),
+        "warning"
+      );
+    } else {
+      toast.show(t("projects.batchDone", { count: result.synced_count }), "success");
+    }
+    showDeployDialog.value = false;
+  } catch (e: unknown) {
+    toast.show(String(e), "error");
+  } finally {
+    projectBusy.value = "";
+  }
+}
+
 function getAgentNameFromPath(path: string): string {
   // M7：纯字符串映射，不再在渲染路径发日志 IPC
   const lowerPath = path.toLowerCase();
@@ -922,22 +1130,117 @@ function getAgentNameFromPath(path: string): string {
               <RefreshCw v-if="deletingAgentPath === row.source.path" :size="12" class="animate-spin" />
               <Trash2 v-else :size="12" />
             </button>
-            <button
-              v-if="isProjectSource(row.source)"
-              class="src-action"
-              style="color: var(--c-danger);"
-              :disabled="deletingProjectPath === row.source.path"
-              :title="t('manage.action_delete')"
-              @click.stop="requestDeleteProjectSource(row.source)"
-            >
-              <RefreshCw v-if="deletingProjectPath === row.source.path" :size="12" class="animate-spin" />
-              <Trash2 v-else :size="12" />
-            </button>
+            <!-- v0.4（评审 P1-5）：项目行只读化——删除动作收敛到项目副本分区，
+                 消除双重渲染与双删除入口；reveal / copy path 保留 -->
             <button class="src-action" style="color: var(--c-text-secondary);" :title="t('manage.copy_path')" @click.stop="actions.copyPath(row.source)">
               <Copy :size="12" />
             </button>
           </span>
         </div>
+      </div>
+    </div>
+
+    <!-- v0.4：项目副本分区（§5.2 六态、动作隐式指向该目标位置） -->
+    <div
+      v-if="showProjectSection"
+      class="mt-3 mb-3 overflow-hidden rounded-lg border"
+      style="background: var(--c-surface); border-color: var(--c-border);"
+    >
+      <div
+        class="flex items-center justify-between gap-2 border-b px-3 py-2"
+        style="border-color: color-mix(in srgb, var(--c-border-subtle) 55%, transparent); background: color-mix(in srgb, var(--c-surface) 84%, var(--c-bg));"
+      >
+        <div class="flex items-center gap-1.5 text-[11px] font-semibold" style="color: var(--c-text);">
+          <FileBox :size="13" />
+          {{ t("projects.section") }}
+        </div>
+        <span class="text-[10px] truncate hidden sm:inline" style="color: var(--c-text-secondary);" :title="t('projects.sectionHint')">
+          {{ t("projects.sectionHint") }}
+        </span>
+        <button
+          type="button"
+          class="ml-auto shrink-0 inline-flex items-center gap-1 rounded-md px-2 py-1 text-[11px] cursor-pointer disabled:opacity-50"
+          style="background: var(--c-surface-hover); color: var(--c-text-secondary);"
+          :title="t('projects.deployToProjects')"
+          :disabled="Boolean(projectBusy)"
+          @click.stop="openDeployDialog"
+        >
+          <DownloadCloud :size="11" />
+          {{ t("projects.deployToProjects") }}
+        </button>
+      </div>
+      <template v-if="projectGroups.length > 0">
+        <div v-for="group in projectGroups" :key="group.root">
+          <div class="flex items-center gap-1.5 px-3 pt-2 pb-1 text-[10px] font-semibold" style="color: var(--c-text-secondary);">
+            <Folder :size="11" />
+            <span class="truncate" :title="displayPath(group.root)">{{ rootDisplayName(group.root) }}</span>
+          </div>
+          <div
+            v-for="(st, i) in group.items"
+            :key="st.target.path"
+            class="group flex items-center gap-2.5 px-3 py-2 transition-colors hover:bg-[var(--c-surface-hover)]"
+            :class="i < group.items.length - 1 ? 'border-b' : ''"
+            :style="{ borderColor: 'color-mix(in srgb, var(--c-border-subtle) 55%, transparent)' }"
+          >
+            <span
+              class="flex h-7 w-7 shrink-0 items-center justify-center rounded-md"
+              :style="projectStatusStyle(st.state)"
+            >
+              <component :is="st.state === 'linked' || st.state === 'broken-link' ? 'Link2' : 'FileBox'" :size="13" />
+            </span>
+            <span class="min-w-0 flex-1">
+              <span class="flex flex-wrap items-center gap-1.5">
+                <span class="text-[11px] font-medium" style="color: var(--c-text);">{{ st.target.subdir }}</span>
+                <span
+                  class="text-[10px] px-1.5 py-0.5 rounded shrink-0"
+                  :style="projectStatusStyle(st.state)"
+                  :title="t(st.tooltipKey)"
+                >
+                  {{ t(st.labelKey) }}
+                </span>
+                <span
+                  v-if="st.state === 'drifted'"
+                  class="text-[10px] px-1.5 py-0.5 rounded shrink-0 font-mono"
+                  style="background: var(--c-warning-light); color: var(--c-warning);"
+                  :title="t('projects.stateTooltipDrifted')"
+                >
+                  ≠ {{ vibeSource && vibeSource.content_hash ? vibeSource.content_hash.slice(0, 8) : "—" }}
+                </span>
+              </span>
+              <span v-if="st.source" class="path-label block truncate" :title="displayPath(st.source.path)">
+                {{ displayPath(st.source.path) }}
+              </span>
+              <span v-else class="path-label block truncate" :title="displayPath(st.target.path)">
+                {{ displayPath(st.target.path) }}
+              </span>
+            </span>
+            <span class="ml-auto flex shrink-0 items-center gap-1 opacity-80 transition-opacity group-hover:opacity-100">
+              <button
+                v-if="st.source"
+                class="src-action"
+                style="color: var(--c-text-secondary);"
+                :title="t('manage.reveal')"
+                @click.stop="actions.reveal({ path: st.source.path })"
+              >
+                <FolderOpen :size="12" />
+              </button>
+              <button
+                v-for="act in st.actions"
+                :key="act"
+                class="text-[11px] px-2 py-1 rounded cursor-pointer transition-colors shrink-0 whitespace-nowrap disabled:opacity-50"
+                :style="projectActionStyle(act)"
+                :disabled="Boolean(projectBusy)"
+                @click.stop="onProjectActionClick(st, act)"
+              >
+                {{ projectActionBusy(st, act) ? "..." : t(actionLabelKey(act)) }}
+              </button>
+              <span v-if="st.actions.length === 0" class="text-[11px]" style="color: var(--c-text-secondary);">—</span>
+            </span>
+          </div>
+        </div>
+      </template>
+      <div v-else class="px-3 py-2 text-[11px]" style="color: var(--c-text-secondary);">
+        {{ t("projects.noneForSkill") }}
       </div>
     </div>
 
@@ -1301,14 +1604,6 @@ function getAgentNameFromPath(path: string): string {
       @confirm="confirmDeleteAgentSource"
       @cancel="pendingAgentDelete = null"
     />    <ConfirmDialog
-      v-if="pendingProjectDelete"
-      :title="t('manage.action_delete')"
-      :message="t('skills.delete_project_confirm', { name: `${skill.name || skill.id} (${sourceLabel(pendingProjectDelete)})` })"
-      :confirm-text="t('skills.delete')"
-      :danger="true"
-      @confirm="confirmDeleteProjectSource"
-      @cancel="pendingProjectDelete = null"
-    />    <ConfirmDialog
       v-if="pendingOverwrite"
       :title="t('manage.overwrite_confirm_title')"
       :message="t('manage.overwrite_confirm_message', {
@@ -1320,6 +1615,90 @@ function getAgentNameFromPath(path: string): string {
       @confirm="confirmPendingOverwrite"
       @cancel="cancelPendingOverwrite"
     />
+    <ConfirmDialog
+      v-if="pendingProjectAction"
+      :title="projectConfirmTitle(pendingProjectAction.action)"
+      :message="projectConfirmMessage(pendingProjectAction.status, pendingProjectAction.action)"
+      :confirm-text="t('common.confirm')"
+      :danger="pendingProjectAction.action === 'remove-copy' || pendingProjectAction.action === 'overwrite-library' || pendingProjectAction.action === 'update-copy'"
+      :disabled="Boolean(projectBusy)"
+      @confirm="runProjectAction(pendingProjectAction.status, pendingProjectAction.action)"
+      @cancel="pendingProjectAction = null; importLinkMode = false"
+    >
+      <template v-if="pendingProjectAction.action === 'import'" #body>
+        <label class="mt-2 flex items-start gap-2 text-[12px] cursor-pointer select-none" style="color: var(--c-text);">
+          <input v-model="importLinkMode" type="checkbox" class="mt-0.5 w-3.5 h-3.5 rounded shrink-0" style="accent-color: var(--c-primary);" />
+          <span>
+            {{ t("projects.importLinkModeLabel") }}
+            <span class="block text-[11px]" style="color: var(--c-text-secondary);">{{ t("projects.importLinkModeHint") }}</span>
+          </span>
+        </label>
+      </template>
+    </ConfirmDialog>
+    <!-- 跨项目分发对话框：显式复选目标（默认全不选），确认列绝对路径 -->
+    <Teleport to="body">
+      <div
+        v-if="showDeployDialog"
+        class="modal-backdrop fixed inset-0 z-50 flex items-center justify-center p-4"
+        role="dialog"
+        aria-modal="true"
+        :aria-label="t('projects.deployDialogTitle')"
+        @click.self="showDeployDialog = false"
+      >
+        <div class="modal-shell flex w-full max-w-md flex-col" style="max-height: 70vh;">
+          <div class="modal-header shrink-0">
+            <h3 class="text-sm font-semibold" style="color: var(--c-text);">
+              {{ t("projects.deployDialogTitle") }} · {{ skill.name || skill.id }}
+            </h3>
+            <button class="inline-flex h-7 w-7 cursor-pointer items-center justify-center rounded-md" style="color: var(--c-text-secondary);" @click="showDeployDialog = false">&times;</button>
+          </div>
+          <div class="min-h-0 flex-1 overflow-y-auto p-4 space-y-3">
+            <p class="text-[11px]" style="color: var(--c-text-secondary);">
+              {{ t("projects.deployTargetHint") }} · {{ t("projects.copyAutoUpdateHint") }}
+            </p>
+            <div
+              v-for="group in projectsStore.listTargets"
+              :key="group.root"
+              class="rounded-md border"
+              style="border-color: var(--c-border);"
+            >
+              <div class="px-3 py-1.5 text-[11px] font-semibold truncate" style="color: var(--c-text); background: var(--c-surface-hover);" :title="group.root">
+                {{ rootDisplayName(group.root) }}
+              </div>
+              <label
+                v-for="t1 in group.targets"
+                :key="t1.path"
+                class="flex items-center gap-2 px-3 py-1.5 text-[11px] cursor-pointer hover:bg-[var(--c-surface-hover)]"
+                style="color: var(--c-text);"
+              >
+                <input
+                  type="checkbox"
+                  class="h-3.5 w-3.5 rounded"
+                  style="accent-color: var(--c-primary);"
+                  :checked="deployTargets.has(targetKey(t1.root, t1.subdir))"
+                  @change="toggleDeployTarget(targetKey(t1.root, t1.subdir))"
+                />
+                <span class="truncate flex-1" :title="t1.path">{{ t1.subdir }}</span>
+                <span v-if="!t1.exists" class="text-[10px] shrink-0" style="color: var(--c-text-tertiary);">{{ t("skills.install_subdir_will_create") }}</span>
+              </label>
+            </div>
+          </div>
+          <div class="flex shrink-0 items-center justify-end gap-2 border-t px-4 py-2.5" style="border-color: var(--c-border);">
+            <span class="mr-auto text-[11px]" style="color: var(--c-text-tertiary);">{{ deployTargets.size }} / {{ allProjectTargets.length }}</span>
+            <button class="rounded-md px-3 py-1.5 text-[11px] cursor-pointer" style="color: var(--c-text-secondary); border: 1px solid var(--c-border);" @click="showDeployDialog = false">{{ t("common.cancel") }}</button>
+            <button
+              class="inline-flex items-center gap-1.5 rounded-md px-4 py-1.5 text-[11px] font-medium cursor-pointer disabled:opacity-50"
+              style="background: var(--c-primary); color: white;"
+              :disabled="deployTargets.size === 0 || projectBusy === 'batch-deploy'"
+              @click="executeBatchDeploy"
+            >
+              <Loader2 v-if="projectBusy === 'batch-deploy'" :size="12" class="animate-spin" />
+              {{ t("projects.actionDeploy") }} ({{ deployTargets.size }})
+            </button>
+          </div>
+        </div>
+      </div>
+    </Teleport>
     <ConfirmDialog
       v-if="showMultiRemoveConfirm"
       :title="t('manage.internal_conflict_keep_action')"

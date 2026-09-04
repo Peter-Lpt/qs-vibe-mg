@@ -60,6 +60,7 @@ import {
   Loader2,
   Redo2,
   Undo2,
+  Globe,
 } from "@lucide/vue";
 
 const icons = {
@@ -121,6 +122,7 @@ const icons = {
   Loader2,
   Redo2,
   Undo2,
+  Globe,
 };
 
 export function registerIcons(app: App) {

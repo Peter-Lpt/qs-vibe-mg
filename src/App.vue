@@ -6,6 +6,7 @@ import { useAgentsStore } from "./stores/agents";
 import { useSkillsStore } from "./stores/skills";
 import { useHistoryStore } from "./stores/history";
 import { useAppStore } from "./stores/app";
+import { useProjectsStore } from "./stores/projects";
 import { useToast } from "./composables/useToast";
 import { useSmartViews } from "./composables/useSmartViews";
 import { useManageFilters } from "./components/manage/manageFilters";
@@ -14,12 +15,14 @@ import AppLayout from "./components/layout/AppLayout.vue";
 import AppSidebar from "./components/layout/AppSidebar.vue";
 import SkillsView from "./components/manage/SkillsView.vue";
 import PluginSkillsView from "./components/manage/PluginSkillsView.vue";
+import ProjectWorkspace from "./components/manage/ProjectWorkspace.vue";
 import HistoryTab from "./components/history/HistoryTab.vue";
 import SettingsPage from "./components/settings/SettingsPage.vue";
 import ToastContainer from "./components/common/ToastContainer.vue";
 
 const { locale, t } = useI18n();
 const agentsStore = useAgentsStore();
+const projectsStore = useProjectsStore();
 const skillsStore = useSkillsStore();
 const historyStore = useHistoryStore();
 const appStore = useAppStore();
@@ -131,6 +134,7 @@ async function handleUndoRedo(kind: "undo" | "redo") {
     }
     // 与其余变更路径保持双刷惯例（undo 可能摘除/重建 agent 链接）
     await Promise.all([skillsStore.fetchSkills(), agentsStore.fetchAgents()]);
+    if ((appStore.config?.project_roots?.length ?? 0) > 0) void projectsStore.refresh();
     await historyStore.fetchHistory();
   } catch (error: unknown) {
     toast.show(String(error), "error");
@@ -173,6 +177,11 @@ onMounted(async () => {
   appStore.init();
   locale.value = appStore.locale;
   await appStore.fetchConfig();
+  // v0.4：配置了项目根才拉取项目同步目标（只读派生列表；失败静默，
+  // 详情页项目分区自行兜底重取）
+  if ((appStore.config?.project_roots?.length ?? 0) > 0) {
+    void projectsStore.fetchTargets();
+  }
   await skillsStore.loadUpdateChecks();
   // 启动后台静默检查更新（不阻塞 UI；失败静默，托盘/徽章空态由 U12 兜底）
   if (appStore.config?.ui?.auto_check_updates !== false) {
@@ -222,8 +231,15 @@ onUnmounted(() => {
     </template>
 
     <KeepAlive>
+      <!-- v0.4（D8）：项目上下文 = 项目工作区（列表隔离 + 隐式目标）；
+           智能视图在侧边栏点击时已回落全局，这里只需判 scope -->
+      <ProjectWorkspace
+        v-if="appStore.isProjectScope && appStore.activeView !== 'history' && appStore.activeView !== 'settings'"
+        :key="'project-workspace'"
+        @back-to-global="appStore.setScopeContext('global')"
+      />
       <PluginSkillsView
-        v-if="appStore.activeView === 'plugins'"
+        v-else-if="appStore.activeView === 'plugins'"
         :key="'plugin-skills'"
       />
       <SkillsView

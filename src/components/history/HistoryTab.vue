@@ -1,7 +1,7 @@
 <script setup lang="ts">
 import { computed, ref, watch, type Component } from "vue";
 import { useI18n } from "vue-i18n";
-import { Link2, Unlink, Package, Download, Trash2, Undo2, Redo2, Info } from "@lucide/vue";
+import { Link2, Unlink, Package, Download, Trash2, Undo2, Redo2, Info, Send, RefreshCw, FolderInput, FolderX, CircleHelp } from "@lucide/vue";
 import { useHistoryStore } from "../../stores/history";
 import { useSkillsStore } from "../../stores/skills";
 import { useAgentsStore } from "../../stores/agents";
@@ -11,7 +11,7 @@ import ConfirmDialog from "../common/ConfirmDialog.vue";
 import EmptyState from "../common/EmptyState.vue";
 import SkeletonCard from "../common/SkeletonCard.vue";
 
-const { t } = useI18n();
+const { t, te } = useI18n();
 const historyStore = useHistoryStore();
 const skillsStore = useSkillsStore();
 const agentsStore = useAgentsStore();
@@ -29,6 +29,12 @@ const actionTypes = [
   { value: "detach_keep_local_copy", labelKey: "history.filter_detach_keep_local_copy" },
   { value: "batch_link", labelKey: "history.filter_batch_link" },
   { value: "batch_unlink", labelKey: "history.filter_batch_unlink" },
+  // v0.4 M3：项目操作变体——复用 action_* 标签键（filter_* 新键缺失会漏原始 key，属事故）
+  { value: "delete_project_source", labelKey: "history.action_delete_project_source" },
+  { value: "install_to_project", labelKey: "history.action_install_to_project" },
+  { value: "update_project_copy", labelKey: "history.action_update_project_copy" },
+  { value: "import_project_linked", labelKey: "history.action_import_project_linked" },
+  { value: "unknown", labelKey: "history.action_unknown" },
 ];
 
 const totalPages = computed(() =>
@@ -99,15 +105,62 @@ function formatTime(ts: string): string {
   }
 }
 
-function getActionLabel(entry: {
-  action: string;
-  skill_id: string;
-  agent_id?: string;
-  mode?: string;
-  undone: boolean;
+// —— v0.4 M3：项目操作标签与目标展示辅助（缺键以人写串兜底，绝不外泄 i18n 原始 key）——
+
+/** 动作字符串的兜底展示名：下划线转空格（如 delete_project_source → "delete project source"） */
+function humanizeAction(action: string): string {
+  return action.replace(/_/g, " ");
+}
+
+/** 动作标签：优先 history.action_<action>；键缺失时回退人写串（评审 P2-6/P2-7） */
+function actionLabel(action: string): string {
+  const key = `history.action_${action}`;
+  return te(key) ? t(key) : humanizeAction(action);
+}
+
+/** 过滤下拉选项标签：labelKey 缺失时以 value 的人写串兜底 */
+function filterOptionLabel(at: { value: string; labelKey: string }): string {
+  if (te(at.labelKey)) return t(at.labelKey);
+  return at.value ? humanizeAction(at.value) : t(at.labelKey);
+}
+
+/** target_root 的目录名：按 / 或 \ 拆分取最后一段（兼容 Windows 盘符与尾分隔符） */
+function pathBasename(p: string): string {
+  const parts = p.split(/[/\\]+/).filter((s) => s.length > 0);
+  return parts.length > 0 ? parts[parts.length - 1] : p;
+}
+
+/** 条目是否带项目目标（target_root 非空） */
+function hasTarget(entry: { target_root?: string | null }): boolean {
+  return Boolean(entry.target_root && entry.target_root.trim());
+}
+
+/** 友好目标名：{root 目录名}/{subdir}；无 target_root 返回空串 */
+function targetDisplayName(entry: {
+  target_root?: string | null;
+  target_subdir?: string | null;
 }): string {
+  const root = (entry.target_root || "").trim();
+  if (!root) return "";
+  const subdir = (entry.target_subdir || "").trim().replace(/^[/\\]+/, "");
+  const base = pathBasename(root);
+  return subdir ? `${base}/${subdir}` : base;
+}
+
+/** 摘要行正文：技能名 + （有项目目标时）→ 友好目标名——纯数据组合，不依赖新 i18n 键 */
+function skillFlowText(entry: {
+  skill_id: string;
+  target_root?: string | null;
+  target_subdir?: string | null;
+}): string {
+  const target = targetDisplayName(entry);
+  return target ? `${entry.skill_id} → ${target}` : entry.skill_id;
+}
+
+function getActionLabel(entry: HistoryEntry): string {
   const skill = entry.skill_id;
-  const agent = entry.agent_id || "";
+  // agent 名位置：无 agent_id 但有项目目标时以友好目标名兜底，不渲染空白/“null”
+  const agent = entry.agent_id || (hasTarget(entry) ? targetDisplayName(entry) : "");
   const mode = entry.mode || "symlink";
 
   switch (entry.action) {
@@ -134,8 +187,16 @@ function getActionLabel(entry: {
         count: skill.split(",").length,
         agent,
       });
+    // v0.4 M3：项目操作——agent_id 恒 null，目标由 target_* 承载；摘要为 技能 → 友好目标名
+    case "install_to_project":
+    case "update_project_copy":
+    case "import_project_linked":
+    case "delete_project_source":
+    case "unknown":
+      return skillFlowText(entry);
     default:
-      return entry.action;
+      // 未知动作容错：不再裸展示动作串（动作名已由徽标列兜底展示）
+      return skillFlowText(entry);
   }
 }
 
@@ -153,6 +214,17 @@ function getActionIcon(action: string): Component {
       return Download;
     case "delete":
       return Trash2;
+    // v0.4 M3：项目操作图标
+    case "install_to_project":
+      return Send;
+    case "update_project_copy":
+      return RefreshCw;
+    case "import_project_linked":
+      return FolderInput;
+    case "delete_project_source":
+      return FolderX;
+    case "unknown":
+      return CircleHelp;
     default:
       return Info;
   }
@@ -172,17 +244,51 @@ function getActionColor(action: string): string {
       return "var(--c-success)";
     case "delete":
       return "var(--c-danger)";
+    // v0.4 M3：项目操作配色（分发/并入 primary，副本更新 warning，删项目来源 danger）
+    case "install_to_project":
+    case "import_project_linked":
+      return "var(--c-primary)";
+    case "update_project_copy":
+      return "var(--c-warning)";
+    case "delete_project_source":
+      return "var(--c-danger)";
+    case "unknown":
+      return "var(--c-text-tertiary)";
     default:
       return "var(--c-text-secondary)";
   }
+}
+
+// v0.4 M3：项目部署类动作为 undo-only——后端 redo 直接报中文「不可重做」错误
+const UNDO_ONLY_ACTIONS = new Set([
+  "install_to_project",
+  "update_project_copy",
+  "import_project_linked",
+]);
+
+function isUndoOnlyAction(action: string): boolean {
+  return UNDO_ONLY_ACTIONS.has(action);
 }
 
 function canUndoEntry(entry: { id: string; undone: boolean }): boolean {
   return !entry.undone && historyStore.latestUndoableId === entry.id;
 }
 
-function canRedoEntry(entry: { id: string; undone: boolean }): boolean {
-  return entry.undone && historyStore.latestRedoableId === entry.id;
+function canRedoEntry(entry: HistoryEntry): boolean {
+  return (
+    entry.undone &&
+    historyStore.latestRedoableId === entry.id &&
+    !isUndoOnlyAction(entry.action)
+  );
+}
+
+/** undo-only 条目撤销后位于重做堆栈顶：展示禁用态 redo 按钮（外观禁用，点击仍透传后端「不可重做」错误到 toast，不静默） */
+function isUndoOnlyRedoTop(entry: HistoryEntry): boolean {
+  return (
+    entry.undone &&
+    historyStore.latestRedoableId === entry.id &&
+    isUndoOnlyAction(entry.action)
+  );
 }
 
 async function handleEntryUndo(entryId: string) {
@@ -265,7 +371,7 @@ async function handleClearHistory() {
             :key="at.value"
             :value="at.value"
           >
-            {{ t(at.labelKey) }}
+            {{ filterOptionLabel(at) }}
           </option>
         </select>
         <svg
@@ -341,10 +447,14 @@ async function handleClearHistory() {
                 :style="{ color: getActionColor(entry.action) }"
               >
                 <component :is="getActionIcon(entry.action)" :size="14" class="shrink-0" />
-                <span>{{ t(`history.action_${entry.action}`) }}</span>
+                <span>{{ actionLabel(entry.action) }}</span>
               </span>
             </td>
-            <td class="py-2.5 pr-3" style="color: var(--c-text);">
+            <td
+              class="py-2.5 pr-3"
+              style="color: var(--c-text);"
+              :title="entry.target_root || undefined"
+            >
               {{ getActionLabel(entry) }}
             </td>
             <td class="py-2.5 pr-3">
@@ -375,6 +485,16 @@ async function handleClearHistory() {
                 v-else-if="canRedoEntry(entry)"
                 class="px-2 py-1 text-xs rounded border cursor-pointer transition-colors hover:opacity-80 inline-flex items-center gap-1"
                 style="border-color: var(--c-border); color: var(--c-primary);"
+                :title="t('history.redo_entry')"
+                @click="handleEntryRedo(entry.id)"
+              >
+                <Redo2 :size="14" class="shrink-0" />
+                {{ t('history.redo_entry') }}
+              </button>
+              <button
+                v-else-if="isUndoOnlyRedoTop(entry)"
+                class="px-2 py-1 text-xs rounded border cursor-not-allowed transition-colors inline-flex items-center gap-1 opacity-45"
+                style="border-color: var(--c-border); color: var(--c-text-secondary);"
                 :title="t('history.redo_entry')"
                 @click="handleEntryRedo(entry.id)"
               >

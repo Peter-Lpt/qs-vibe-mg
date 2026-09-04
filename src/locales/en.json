@@ -98,7 +98,14 @@
     "version_badge": "Plugin cache version",
     "vendor_other": "Other sources",
     "plugin_count": "{count} plugin(s)",
-    "update_marketplace_scope": "Update all plugins in this marketplace ({marketplace})"
+    "update_marketplace_scope": "Update all plugins in this marketplace ({marketplace})",
+    "adopt_to_project_menu": "Adopt to project…",
+    "adopt_to_library_menu": "Adopt to library…",
+    "adopt_to_project_scope": "Adopt to {name}",
+    "adopt_to_project_success": "Adopted \"{name}\" to project {project}",
+    "pick_subdir_title": "Choose skills subfolder",
+    "adopt_picker_hint": "Pick a project location; missing folders are created automatically.",
+    "will_create_tag": "will create"
   },
   "manage": {
     "title": "Symlink Management",
@@ -355,7 +362,8 @@
     "batch_result_skipped": "Skipped",
     "sort_by_updated": "Recently updated",
     "sort_by_linked_agents": "Linked Agents",
-    "group_optional_sync": "Optional sync"
+    "group_optional_sync": "Optional sync",
+    "repair_project_only": "Project-only (can import to library)"
   },
   "skills": {
     "install": "Install Skill",
@@ -395,7 +403,17 @@
     "install_linking": "Linking…",
     "install_link_failed": "Installed, but {count} agent link(s) failed",
     "source_deleted": "Deleted source {skill}",
-    "install_git_invalid": "Invalid Git URL. It must start with https://, http://, ssh://, or git@"
+    "install_git_invalid": "Invalid Git URL. It must start with https://, http://, ssh://, or git@",
+    "install_location_label": "Install location",
+    "install_location_library": "Skill library (default)",
+    "install_location_project": "Project copy",
+    "install_project_root_label": "Project root",
+    "install_subdir_placeholder": "Select a skills folder",
+    "install_subdir_will_create": "will be created",
+    "install_project_hint": "Project installs are always plain copies (Git-friendly, no machine-specific links); copies don't track provenance, so upstream updates aren't detected automatically",
+    "install_subdir_required": "Please choose a skills folder first",
+    "install_root_required": "No project available yet — add a project root in Settings first",
+    "install_project_success": "Installed \"{name}\" to {target}"
   },
   "agents": {
     "add": "Add Agent",
@@ -485,7 +503,9 @@
     "action_install_to_project": "Deployed to project",
     "action_update_project_copy": "Updated project copy",
     "action_import_project_linked": "Imported + project linked",
-    "action_unknown": "Unknown action"
+    "action_unknown": "Unknown action",
+    "action_delete_project_source": "Removed project source",
+    "action_update": "Updated skill"
   },
   "errors": {},
   "settings": {
@@ -564,7 +584,12 @@
     "agent_disabled_badge": "Disabled",
     "agent_col_agent": "Agent",
     "agent_col_status": "Status",
-    "agent_col_actions": "Actions"
+    "agent_col_actions": "Actions",
+    "project_deploy_mode_default": "Default skill deploy mode for projects",
+    "project_deploy_mode_no_junction": "Symlink is the advanced option: project deploys never fall back to a Junction (even less Git-portable); missing symlink permission on Windows fails with an error.",
+    "project_subdir_unset": "Not set",
+    "project_subdir_unset_hint": "When unset, deploying to this project asks you to pick a subdir once and remembers it.",
+    "project_scope_fallback": "That project root was removed from the list; the scope fell back to global."
   },
   "projects": {
     "group": "Projects",
@@ -637,6 +662,11 @@
     "confirmOverwriteLibraryForceHint": "Contents differ on both sides; confirming will force-overwrite.",
     "cleanupBrokenLink": "Clean up broken link",
     "linkDisabledJunctionNote": "Without symlink permission on Windows, a Junction is used instead (same effect).",
-    "statusLabel": "Project status"
+    "statusLabel": "Project status",
+    "noneForSkill": "Not deployed to any project yet; use \"Deploy to project\" in the skill detail view.",
+    "conflictProjectHint": "Handle project-copy differences in the \"Project copies\" section below (drift is not a name conflict).",
+    "updateCopySuccess": "Project copy updated to library version ({name})",
+    "confirmUpdateCopy": "Overwrite the project copy of \"{skill}\" with the library version? Local edits are snapshotted to trash first and can be restored.",
+    "batchRemoveConfirm": "Remove {count} selected skill copies in this project ({name}). Real copies go to trash (undoable); links are just detached."
   }
 }

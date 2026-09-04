@@ -98,7 +98,14 @@
     "version_badge": "插件缓存版本",
     "vendor_other": "其他来源",
     "plugin_count": "{count} 个插件",
-    "update_marketplace_scope": "更新此市场全部插件 ({marketplace})"
+    "update_marketplace_scope": "更新此市场全部插件 ({marketplace})",
+    "adopt_to_project_menu": "认领到项目…",
+    "adopt_to_library_menu": "认领到库…",
+    "adopt_to_project_scope": "认领到 {name}",
+    "adopt_to_project_success": "已把「{name}」认领到项目 {project}",
+    "pick_subdir_title": "选择技能子目录",
+    "adopt_picker_hint": "选择要认领到的项目位置；不存在的目录会自动创建。",
+    "will_create_tag": "将创建"
   },
   "manage": {
     "title": "软连接管理",
@@ -355,7 +362,8 @@
     "batch_result_skipped": "跳过",
     "sort_by_updated": "最近更新",
     "sort_by_linked_agents": "关联 Agent 数",
-    "group_optional_sync": "可选同步"
+    "group_optional_sync": "可选同步",
+    "repair_project_only": "仅项目存在（可并入库）"
   },
   "skills": {
     "install": "安装 Skill",
@@ -395,7 +403,17 @@
     "install_linking": "正在链接…",
     "install_link_failed": "安装完成，但有 {count} 个 Agent 链接失败",
     "source_deleted": "已删除来源 {skill}",
-    "install_git_invalid": "Git URL 格式不正确，请以 https:// 、http:// 、ssh:// 或 git@ 开头"
+    "install_git_invalid": "Git URL 格式不正确，请以 https:// 、http:// 、ssh:// 或 git@ 开头",
+    "install_location_label": "安装位置",
+    "install_location_library": "技能库（默认）",
+    "install_location_project": "项目副本",
+    "install_project_root_label": "项目根目录",
+    "install_subdir_placeholder": "选择技能子目录",
+    "install_subdir_will_create": "将创建",
+    "install_project_hint": "安装到项目始终使用复制（Git 友好，换机不失效）；副本不记录来源，不会自动检测上游更新",
+    "install_subdir_required": "请先选择技能子目录",
+    "install_root_required": "还没有可选的项目，请先在设置中添加项目根目录",
+    "install_project_success": "已把「{name}」安装到 {target}"
   },
   "agents": {
     "add": "添加 Agent",
@@ -485,7 +503,9 @@
     "action_install_to_project": "分发到项目",
     "action_update_project_copy": "更新项目副本",
     "action_import_project_linked": "并入库（项目改链接）",
-    "action_unknown": "未知操作"
+    "action_unknown": "未知操作",
+    "action_delete_project_source": "删除项目来源",
+    "action_update": "更新技能"
   },
   "errors": {},
   "settings": {
@@ -564,7 +584,12 @@
     "agent_disabled_badge": "已禁用",
     "agent_col_agent": "Agent",
     "agent_col_status": "状态",
-    "agent_col_actions": "操作"
+    "agent_col_actions": "操作",
+    "project_deploy_mode_default": "项目技能分发默认方式",
+    "project_deploy_mode_no_junction": "符号链接为高级选项：项目分发不会回退成 Junction（Junction 进 Git 更不可移植），Windows 缺少符号链接权限时直接报错。",
+    "project_subdir_unset": "未设置",
+    "project_subdir_unset_hint": "未设置时，分发到该项目会让你选一次子目录并记住。",
+    "project_scope_fallback": "当前项目根已从列表移除，作用域已回到全局。"
   },
   "projects": {
     "group": "项目",
@@ -637,6 +662,11 @@
     "confirmOverwriteLibraryForceHint": "两边内容有差异，确认后将强制覆盖。",
     "cleanupBrokenLink": "清理失效链接",
     "linkDisabledJunctionNote": "Windows 无符号链接权限时会自动改用 Junction（效果等同链接）。",
-    "statusLabel": "项目状态"
+    "statusLabel": "项目状态",
+    "noneForSkill": "尚未部署到任何项目；在库技能详情页可「分发到项目」。",
+    "conflictProjectHint": "项目副本的差异请在下方「项目副本」分区处理（漂移不是同名冲突）。",
+    "updateCopySuccess": "项目副本已更新为库版本（{name}）",
+    "confirmUpdateCopy": "用库版本覆盖项目副本「{skill}」？项目内的本地修改将先进入回收站，可撤销找回。",
+    "batchRemoveConfirm": "将移除本项目中选中的 {count} 个技能副本（{name}）。真实副本先进回收站可撤销，链接仅摘除。"
   }
 }

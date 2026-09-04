@@ -257,6 +257,9 @@ function handleFilterGroup(group: RepairGroupId) {
     // M2：不再借道 needs_attention（口径放大混入缺字段等其它异常），
     // 改用专用状态预设，与 IssueRepairPanel 的 hasLinkedElsewhere 谓词同源
     filterModel.statusPreset.value = "linked_elsewhere";
+  } else if (group === "project_only") {
+    // v0.4：仅项目存在——用 project 作用域筛选承接（并入库走项目工作区/详情分区）
+    filterModel.libraryScope.value = new Set(["project"]);
   } else {
     filterModel.libraryScope.value = new Set([...filterModel.libraryScope.value, "missing_library"]);
   }

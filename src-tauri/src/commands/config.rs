@@ -93,6 +93,8 @@ fn update_config_sync(
         .to_string();
     }
 
+    // 注：update_config 只按显式参数改字段——project_subdir_defaults 由
+    // set_project_subdir_default 独立维护，load_config 新读后原样保留，无覆盖问题。
     save_config(&config)?;
     Ok(config)
 }

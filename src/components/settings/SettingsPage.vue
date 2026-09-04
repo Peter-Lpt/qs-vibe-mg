@@ -1,8 +1,9 @@
 <script setup lang="ts">
 import { computed, onMounted, ref } from "vue";
 import { useI18n } from "vue-i18n";
-import { useAppStore, type Locale, type ThemeMode } from "../../stores/app";
+import { useAppStore, type Locale, type ProjectDeployMode, type ThemeMode } from "../../stores/app";
 import { useAgentsStore } from "../../stores/agents";
+import { useProjectsStore } from "../../stores/projects";
 import { open } from "@tauri-apps/plugin-dialog";
 import { useToast } from "../../composables/useToast";
 import { useCloseBehavior, CLOSE_BEHAVIORS } from "../../composables/useCloseBehavior";
@@ -13,6 +14,7 @@ import AgentCard from "./AgentCard.vue";
 const { t } = useI18n();
 const appStore = useAppStore();
 const agentsStore = useAgentsStore();
+const projectsStore = useProjectsStore();
 const toast = useToast();
 
 const themes: { value: ThemeMode; labelKey: string }[] = [
@@ -68,6 +70,14 @@ async function loadProjectRoots() {
     await appStore.fetchConfig();
     await appStore.fetchProjectRootSuggestions();
     projectRootsText.value = (appStore.config?.project_roots ?? []).join("\n");
+    // 子目录概览数据：App.vue 启动时只在「配置了根」时拉取，这里补齐「先开设置页后配根」的时机
+    if (
+      (appStore.config?.project_roots?.length ?? 0) > 0 &&
+      projectsStore.targets.length === 0 &&
+      !projectsStore.loading
+    ) {
+      void projectsStore.fetchTargets();
+    }
   } catch (e: unknown) {
     console.error("Failed to load config:", e);
   } finally {
@@ -78,8 +88,11 @@ async function loadProjectRoots() {
 async function saveProjectRoots() {
   savingProjectRoots.value = true;
   try {
-    await appStore.updateProjectRoots(projectRootsList.value);
+    // 联动（评审遗漏-5）在 store 内：fetchTargets + refreshSkills + 作用域回落校验
+    const result = await appStore.updateProjectRoots(projectRootsList.value);
     toast.show(t("settings.project_roots_saved"), "success");
+    // 作用域回落是 store 内的静默行为，给一条可见回执
+    if (result.scopeFellBack) toast.show(t("settings.project_scope_fallback"), "info");
   } catch (e: unknown) {
     toast.show(String(e), "error");
   } finally {
@@ -116,6 +129,96 @@ function removeProjectRoot(root: string) {
 function detectCurrentFolder(root: string) {
   const suggestion = appStore.projectRootSuggestions.find((item) => item.path === root);
   return suggestion?.is_current ?? false;
+}
+
+// ── v0.4（M3）：项目作用域设置——分发默认方式 + 每根默认子目录 + 子目录概览 ──
+
+/** 后端 utils::path::PROJECT_SKILL_SUBDIRS 的前端镜像（顺序即下拉顺序） */
+const PROJECT_SKILL_SUBDIRS: readonly string[] = [
+  ".claude/skills",
+  ".agents/skills",
+  ".codex/skills",
+  ".github/skills",
+  "skills",
+];
+
+/** Junction 是 Windows 专属概念：该提示只在 Windows 显示 */
+const isWindowsPlatform = /windows|win32|win64/i.test(
+  `${navigator.platform} ${navigator.userAgent}`
+);
+
+const deployModeOptions: { value: ProjectDeployMode; labelKey: string }[] = [
+  { value: "copy", labelKey: "projects.deployModeCopy" },
+  { value: "symlink", labelKey: "projects.deployModeSymlink" },
+];
+
+// 后端白名单外的脏值（旧配置/手改 JSON）一律按默认 copy 显示
+const currentDeployMode = computed<ProjectDeployMode>(() =>
+  appStore.config?.project_deploy_mode_default === "symlink" ? "symlink" : "copy"
+);
+const savingDeployMode = ref(false);
+
+async function handleDeployModeChange(mode: ProjectDeployMode) {
+  if (savingDeployMode.value || mode === currentDeployMode.value) return;
+  savingDeployMode.value = true;
+  try {
+    await appStore.updateProjectDeployMode(mode);
+    toast.show(t("settings.save") + " ✓", "success");
+  } catch (e: unknown) {
+    toast.show(String(e), "error");
+    // 写失败不假装成功：以实际落盘配置回正选中项
+    await appStore.fetchConfig().catch(() => {});
+  } finally {
+    savingDeployMode.value = false;
+  }
+}
+
+/** root 归一：与后端 normalize_root_str 同口径（trim + `\` → `/`），并容忍尾分隔符 */
+function normalizeRootKey(root: string) {
+  return root.trim().replace(/\\/g, "/").replace(/\/+$/, "");
+}
+
+/** 某项目根的默认分发子目录（配置键 = 归一后的 root 原样字符串）；'' = 未设置 */
+function subdirDefaultFor(root: string) {
+  const map = appStore.config?.project_subdir_defaults ?? {};
+  for (const key of [root, normalizeRootKey(root)]) {
+    const value = map[key];
+    if (value) return value;
+  }
+  return "";
+}
+
+const savingSubdirRoot = ref<string | null>(null);
+
+async function handleSubdirDefaultChange(event: Event, root: string) {
+  const el = event.target as HTMLSelectElement;
+  const value = el.value;
+  // Vue 不会在绑定值未变时回写 DOM：失败/并发时手动把下拉恢复到配置真值
+  const revert = () => {
+    el.value = subdirDefaultFor(root);
+  };
+  if (savingSubdirRoot.value) {
+    revert();
+    return;
+  }
+  savingSubdirRoot.value = root;
+  try {
+    // 空值 = 「未设置」→ 传 null 清除该根的记忆项（§7.6 回到「选一次并记忆」）
+    await appStore.setProjectSubdirDefault(root, value || null);
+  } catch (e: unknown) {
+    toast.show(String(e), "error");
+    revert();
+  } finally {
+    savingSubdirRoot.value = null;
+  }
+}
+
+/** 某根下真实存在的技能子目录（数据来自 projectsStore.targets，保存根后联动刷新） */
+function existingTargetsFor(root: string) {
+  const key = normalizeRootKey(root);
+  return projectsStore.targets.filter(
+    (tg) => tg.exists && normalizeRootKey(tg.root) === key
+  );
 }
 
 async function pickVibePath() {
@@ -505,14 +608,45 @@ async function handleAutoCheckUpdatesChange(enabled: boolean) {
             <div
               v-for="root in projectRootsList"
               :key="root"
-              class="flex items-center justify-between gap-3 rounded-md border px-3 py-2 text-[11px]"
+              class="rounded-md border px-3 py-2 text-[11px]"
               style="border-color: var(--c-border); background: var(--c-surface); color: var(--c-text-secondary);"
             >
-              <div class="min-w-0 flex-1">
-                <div class="truncate" style="color: var(--c-text);">{{ root }}</div>
-                <div class="truncate" style="color: var(--c-text-tertiary);">{{ detectCurrentFolder(root) ? t('settings.project_roots_current') : t('settings.project_roots_added') }}</div>
+              <div class="flex items-start justify-between gap-3">
+                <div class="min-w-0 flex-1">
+                  <div class="truncate" style="color: var(--c-text);">{{ root }}</div>
+                  <div class="truncate" style="color: var(--c-text-tertiary);">{{ detectCurrentFolder(root) ? t('settings.project_roots_current') : t('settings.project_roots_added') }}</div>
+                  <!-- v0.4（M3）：技能子目录概览——只列真实存在的目录及其技能数 -->
+                  <div v-if="existingTargetsFor(root).length > 0" class="mt-1.5 flex flex-wrap items-center gap-1.5">
+                    <span class="text-[10px]" style="color: var(--c-text-tertiary);">{{ t('projects.subdirLabel') }}:</span>
+                    <span
+                      v-for="tg in existingTargetsFor(root)"
+                      :key="tg.subdir"
+                      class="rounded-full px-1.5 py-0.5 text-[10px]"
+                      style="background: var(--c-surface-hover); color: var(--c-text-secondary);"
+                      :title="t('projects.skillCount', { count: tg.skill_count })"
+                    >
+                      {{ tg.subdir }} <span style="color: var(--c-text-tertiary);">({{ tg.skill_count }})</span>
+                    </span>
+                  </div>
+                </div>
+                <div class="shrink-0 flex flex-col items-end gap-1">
+                  <span class="text-[10px]" style="color: var(--c-text-tertiary);">{{ t('projects.subdirDefault') }}</span>
+                  <select
+                    :value="subdirDefaultFor(root)"
+                    :disabled="savingSubdirRoot === root"
+                    class="max-w-[180px] rounded-md border px-2 py-1 text-[11px] cursor-pointer"
+                    style="background: var(--c-bg); border-color: var(--c-border); color: var(--c-text);"
+                    :title="t('projects.subdirDefaultHint')"
+                    @change="handleSubdirDefaultChange($event, root)"
+                  >
+                    <option value="">{{ t('settings.project_subdir_unset') }}</option>
+                    <option v-for="sub in PROJECT_SKILL_SUBDIRS" :key="sub" :value="sub">{{ sub }}</option>
+                  </select>
+                  <button class="cursor-pointer hover:opacity-80 transition-colors" style="color: var(--c-danger);" :title="t('settings.project_roots_remove')" @click="removeProjectRoot(root)">&times;</button>
+                </div>
               </div>
-              <button class="cursor-pointer hover:opacity-80 shrink-0 transition-colors" style="color: var(--c-danger);" :title="t('settings.project_roots_remove')" @click="removeProjectRoot(root)">&times;</button>
+              <!-- 未设置：分发时先让用户选一次子目录并记住（§7.6） -->
+              <p v-if="!subdirDefaultFor(root)" class="mt-1 text-[10px]" style="color: var(--c-text-tertiary);">{{ t('settings.project_subdir_unset_hint') }}</p>
             </div>
           </div>
           <p v-else class="text-[11px]" style="color: var(--c-text-tertiary);">{{ t('settings.project_roots_empty') }}</p>
@@ -539,6 +673,32 @@ async function handleAutoCheckUpdatesChange(enabled: boolean) {
           </button>
         </div>
         <p v-if="!projectRootsLoaded" class="text-[11px] mt-1" style="color: var(--c-text-tertiary);">{{ t('settings.project_roots_loading') }}</p>
+      </div>
+
+      <!-- v0.4（D1/§7.5）：库→项目分发的默认方式（copy 默认 / symlink 高级） -->
+      <div>
+        <label class="text-xs font-medium block mb-2" style="color: var(--c-text);">{{ t('settings.project_deploy_mode_default') }}</label>
+        <div class="flex gap-2">
+          <button
+            v-for="opt in deployModeOptions"
+            :key="opt.value"
+            type="button"
+            class="px-3 py-1.5 text-xs rounded-md border cursor-pointer transition-colors disabled:opacity-60"
+            :style="{
+              background: currentDeployMode === opt.value ? 'var(--c-primary)' : 'var(--c-surface)',
+              color: currentDeployMode === opt.value ? 'white' : 'var(--c-text)',
+              borderColor: currentDeployMode === opt.value ? 'var(--c-primary)' : 'var(--c-border)',
+            }"
+            :aria-pressed="currentDeployMode === opt.value"
+            :disabled="savingDeployMode"
+            @click="handleDeployModeChange(opt.value)"
+          >
+            {{ t(opt.labelKey) }}
+            <span v-if="opt.value === 'symlink'" class="opacity-70">· {{ t('projects.sectionAdvanced') }}</span>
+          </button>
+        </div>
+        <p class="text-[11px] mt-2" style="color: var(--c-text-secondary);">{{ t('projects.deployModeSymlinkGitNote') }}</p>
+        <p v-if="isWindowsPlatform" class="text-[11px] mt-1" style="color: var(--c-text-tertiary);">{{ t('settings.project_deploy_mode_no_junction') }}</p>
       </div>
         </div>
       </div>

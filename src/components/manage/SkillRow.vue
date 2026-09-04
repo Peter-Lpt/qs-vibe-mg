@@ -103,6 +103,15 @@ const projectLabels = computed(() =>
     return { name: parts[parts.length - 1] || "Project", key: s.from };
   })
 );
+// v0.4（§7.2/D7）：项目副本与库哈希不一致 → chip 加警示点（漂移不再点亮全局
+// conflict 徽章，行级提醒走这里；悬空项目链接 content_hash 为空不误报）
+const projectDrift = computed(() => {
+  const lib = props.skill.sources.find((s) => s.from === "vibe-lib");
+  if (!lib?.content_hash) return false;
+  return projectSources.value.some(
+    (s) => s.content_hash !== "" && s.content_hash !== lib.content_hash
+  );
+});
 const hasLinkedElsewhere = computed(
   () => classifySkillSources(props.skill, props.agents).hasLinkedElsewhere
 );
@@ -222,10 +231,17 @@ function handleSyncPlugin() {
         <span
           v-for="project in projectLabels"
           :key="project.key"
-          class="badge badge--primary shrink-0"
-          :title="`${project.name} · ${t('manage.source_kind_project')}`"
+          class="badge badge--primary shrink-0 inline-flex items-center gap-1"
+          :title="projectDrift
+            ? `${project.name} · ${t('manage.source_kind_project')} · ${t('projects.stateDrifted')}`
+            : `${project.name} · ${t('manage.source_kind_project')}`"
         >
           {{ project.name }}
+          <span
+            v-if="projectDrift"
+            class="inline-block h-1.5 w-1.5 rounded-full shrink-0"
+            style="background: var(--c-warning);"
+          />
         </span>
         <span
           v-if="skill.from_plugin && skill.plugin_source"

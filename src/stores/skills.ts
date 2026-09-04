@@ -1,8 +1,9 @@
 import { defineStore } from "pinia";
 import { computed, ref, watch } from "vue";
 import { invoke } from "@tauri-apps/api/core";
-import type { Skill, SkillUpdateCheck } from "../types";
+import type { AppConfig, Skill, SkillUpdateCheck, SyncTarget } from "../types";
 import { useAgentsStore } from "./agents";
+import { useAppStore } from "./app";
 
 export interface SyncActionResult {
   synced_count: number;
@@ -70,14 +71,25 @@ export const useSkillsStore = defineStore("skills", () => {
     }
   }
 
-  // M8：plugin 计数刷新（口径与 PluginSkillsView 默认视图一致——排除已认领）
+  // M8：plugin 计数刷新（口径与 PluginSkillsView 默认视图一致——排除已认领，
+  // v0.4 评审 P1-3：同时排除已认领/分发到项目的项，与视图中「未处理」的语义对齐）
   async function refreshPluginSkillsCount() {
     try {
       const pluginSkills = await invoke<Skill[]>("list_plugin_skills");
-      pluginSkillsCount.value = pluginSkills.filter((s) => !s.adopted).length;
+      pluginSkillsCount.value = pluginSkills.filter(
+        (s) => !s.adopted && (s.project_deployments?.length ?? 0) === 0
+      ).length;
     } catch {
       pluginSkillsCount.value = 0;
     }
+  }
+
+  // v0.4 §7.6：记忆某项目根的默认分发子目录（subdir=null 清除记忆）。
+  // 后端返回更新后的完整配置——同步回 app store，让 project_subdir_defaults 立即生效。
+  // （InstallDialog 同事会在 projects.ts 提供同名能力，两者互不依赖、在此并存）
+  async function setProjectSubdirDefault(root: string, subdir: string | null): Promise<void> {
+    const config = await invoke<AppConfig>("set_project_subdir_default", { root, subdir });
+    useAppStore().config = config;
   }
 
   // 清理已不存在于技能列表中的更新检测结果（删除/改名/迁移的 skill），
@@ -137,12 +149,15 @@ export const useSkillsStore = defineStore("skills", () => {
   async function installSkillFromSource(
     sourceMode: string,
     sourceValue: string,
-    reference = false
+    reference = false,
+    target?: SyncTarget | null
   ): Promise<Skill> {
     const skill = await invoke<Skill>("install_skill_from_source", {
       sourceMode,
       sourceValue,
       reference,
+      // v0.4 动作7：null/undefined=装库（现状）；{kind:"project"}=直装到项目
+      target: target ?? null,
     });
     // 整体替换数组引用（而非原地 push/替换），确保 App 层的 [skills, length] watch 触发
     const i = skills.value.findIndex((s) => s.id === skill.id);
@@ -336,8 +351,12 @@ export const useSkillsStore = defineStore("skills", () => {
     return invoke<Skill[]>("list_plugin_skills");
   }
 
-  async function adoptPluginSkill(skillId: string): Promise<Skill> {
-    const adoptedSkill = await invoke<Skill>("adopt_plugin_skill", { skillId });
+  async function adoptPluginSkill(skillId: string, target?: SyncTarget | null): Promise<Skill> {
+    const adoptedSkill = await invoke<Skill>("adopt_plugin_skill", {
+      skillId,
+      // v0.4 动作6：null=认领到库（现状）；{kind:"project"}=认领到项目（D4 冲突报错）
+      target: target ?? null,
+    });
     // 刷新 regular skills 列表以包含新认领的 skill，并同步 plugin 计数（M8）
     await Promise.all([refreshSkills(), refreshPluginSkillsCount()]);
     return adoptedSkill;
@@ -374,5 +393,6 @@ export const useSkillsStore = defineStore("skills", () => {
     batchSkillAction,
     fetchPluginSkills,
     adoptPluginSkill,
+    setProjectSubdirDefault,
   };
 });

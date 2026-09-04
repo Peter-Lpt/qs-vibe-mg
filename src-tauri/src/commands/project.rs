@@ -585,8 +585,8 @@ fn batch_project_link_action_sync(
     };
     for t in &targets {
         let outcome: Result<OpReport, VibeError> = match action {
-            "deploy" => sync_library_to_project_sync(skill_id, &t.root, &t.subdir, false, None)
-                .map(|report| report),
+            // D6：批量不带 force——漂移目标诚实报 Conflict，「更新副本」走单项确认
+            "deploy" => sync_library_to_project_sync(skill_id, &t.root, &t.subdir, false, None),
             "import" => adopt_project_skill_to_library_sync(skill_id, &t.root, &t.subdir, false, false)
                 .map(|_| OpReport {
                     mode: "import".to_string(),

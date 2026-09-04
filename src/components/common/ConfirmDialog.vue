@@ -31,6 +31,8 @@ const emit = defineEmits<{
     @close="emit('cancel')"
   >
     <p class="text-[13px] leading-6" style="color: var(--c-text-secondary);">{{ props.message }}</p>
+    <!-- v0.4：可选附加区（如「并入并转链」高级选项 checkbox）；默认不渲染零影响 -->
+    <slot name="body" />
     <div
       v-if="props.error"
       class="mt-3 rounded-md px-3 py-2 text-xs"

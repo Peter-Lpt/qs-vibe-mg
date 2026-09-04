@@ -2,6 +2,7 @@ import { defineStore } from "pinia";
 import { computed, ref } from "vue";
 import { invoke } from "@tauri-apps/api/core";
 import type {
+  AppConfig,
   OpReport,
   ProjectAction,
   ProjectDeploymentTarget,
@@ -120,6 +121,24 @@ export const useProjectsStore = defineStore("projects", () => {
     return result;
   }
 
+  /**
+   * v0.4 §7.6：记住某项目根的默认技能子目录（InstallDialog 用户手动选定 subdir 后调用）。
+   * 后端 `set_project_subdir_default` 立即落盘并返回完整 Config；这里把返回值同步进
+   * appStore.config——运行时 store 状态写入，不改 app.ts 文件；appStore 经动态 import
+   * 取用，避免与 app.ts 产生顶层耦合。若同步失败（理论上仅 Pinia 未激活时），
+   * 后端已落盘，前端在下次 fetchConfig（应用重启/设置保存）时自然读到新值。
+   */
+  async function setSubdirDefault(root: string, subdir: string): Promise<void> {
+    // camelCase IPC：root / subdir（subdir 传 null 可清除记忆，本 action 只做设置）
+    const config = await invoke<AppConfig>("set_project_subdir_default", { root, subdir });
+    try {
+      const { useAppStore } = await import("./app");
+      useAppStore().config = config;
+    } catch (e: unknown) {
+      console.error("setSubdirDefault: sync appStore.config failed:", e);
+    }
+  }
+
   /** 按 root 分组（root 首次出现顺序），供 UI 渲染「项目 → 子目录」两级列表 */
   const listTargets = computed<ProjectTargetGroup[]>(() => {
     const groups: ProjectTargetGroup[] = [];
@@ -153,5 +172,6 @@ export const useProjectsStore = defineStore("projects", () => {
     adoptProjectToLibrary,
     detachProjectLink,
     batchProjectAction,
+    setSubdirDefault,
   };
 });

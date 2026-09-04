@@ -98,7 +98,14 @@
     "version_badge": "外掛快取版本",
     "vendor_other": "其他來源",
     "plugin_count": "{count} 個外掛",
-    "update_marketplace_scope": "更新此市場全部外掛 ({marketplace})"
+    "update_marketplace_scope": "更新此市場全部外掛 ({marketplace})",
+    "adopt_to_project_menu": "認領到專案…",
+    "adopt_to_library_menu": "認領到中心庫…",
+    "adopt_to_project_scope": "認領到 {name}",
+    "adopt_to_project_success": "已將「{name}」認領到專案 {project}",
+    "pick_subdir_title": "選擇技能子目錄",
+    "adopt_picker_hint": "選擇要認領到的專案位置；不存在的目錄會自動建立。",
+    "will_create_tag": "將建立"
   },
   "manage": {
     "title": "軟連結管理",
@@ -355,7 +362,8 @@
     "batch_result_skipped": "跳過",
     "sort_by_updated": "最近更新",
     "sort_by_linked_agents": "關聯 Agent 數",
-    "group_optional_sync": "可選同步"
+    "group_optional_sync": "可選同步",
+    "repair_project_only": "僅專案存在（可並入庫）"
   },
   "skills": {
     "install": "安裝 Skill",
@@ -395,7 +403,17 @@
     "install_linking": "正在連結…",
     "install_link_failed": "安裝完成，但有 {count} 個 Agent 連結失敗",
     "source_deleted": "已刪除來源 {skill}",
-    "install_git_invalid": "Git URL 格式不正確，請以 https:// 、http:// 、ssh:// 或 git@ 開頭"
+    "install_git_invalid": "Git URL 格式不正確，請以 https:// 、http:// 、ssh:// 或 git@ 開頭",
+    "install_location_label": "安裝位置",
+    "install_location_library": "技能庫（預設）",
+    "install_location_project": "專案副本",
+    "install_project_root_label": "專案根目錄",
+    "install_subdir_placeholder": "選擇技能子目錄",
+    "install_subdir_will_create": "將建立",
+    "install_project_hint": "安裝到專案一律使用複製（Git 友好，換機不失效）；副本不記錄來源，不會自動偵測上游更新",
+    "install_subdir_required": "請先選擇技能子目錄",
+    "install_root_required": "尚無可選的專案，請先在設定中新增專案根目錄",
+    "install_project_success": "已將「{name}」安裝到 {target}"
   },
   "agents": {
     "add": "添加 Agent",
@@ -485,7 +503,9 @@
     "action_install_to_project": "分發到專案",
     "action_update_project_copy": "更新專案副本",
     "action_import_project_linked": "並入庫（專案改連結）",
-    "action_unknown": "未知操作"
+    "action_unknown": "未知操作",
+    "action_delete_project_source": "刪除專案來源",
+    "action_update": "更新技能"
   },
   "errors": {},
   "settings": {
@@ -564,7 +584,12 @@
     "agent_disabled_badge": "已停用",
     "agent_col_agent": "Agent",
     "agent_col_status": "狀態",
-    "agent_col_actions": "操作"
+    "agent_col_actions": "操作",
+    "project_deploy_mode_default": "專案技能預設分發方式",
+    "project_deploy_mode_no_junction": "符號連結為進階選項：專案分發不會回退成 Junction（進 Git 更不可移植），Windows 缺乏符號連結權限時直接報錯。",
+    "project_subdir_unset": "未設定",
+    "project_subdir_unset_hint": "未設定時，分發到該專案會讓你選一次子目錄並記住。",
+    "project_scope_fallback": "目前專案根已從清單移除，作用域已回到全域。"
   },
   "projects": {
     "group": "專案",
@@ -637,6 +662,11 @@
     "confirmOverwriteLibraryForceHint": "兩邊內容有差異，確認後將強制覆蓋。",
     "cleanupBrokenLink": "清理失效連結",
     "linkDisabledJunctionNote": "Windows 無符號連結權限時會自動改用 Junction（效果等同連結）。",
-    "statusLabel": "專案狀態"
+    "statusLabel": "專案狀態",
+    "noneForSkill": "尚未部署到任何專案；在庫技能詳情頁可「分發到專案」。",
+    "conflictProjectHint": "專案副本的差異請在下方「專案副本」分區處理（漂移不是同名衝突）。",
+    "updateCopySuccess": "專案副本已更新為庫版本（{name}）",
+    "confirmUpdateCopy": "用庫版本覆蓋專案副本「{skill}」？專案內的本地修改將先進入回收桶，可復原找回。",
+    "batchRemoveConfirm": "將移除本專案中選取的 {count} 個技能副本（{name}）。真實副本先進回收桶可復原，連結僅摘除。"
   }
 }

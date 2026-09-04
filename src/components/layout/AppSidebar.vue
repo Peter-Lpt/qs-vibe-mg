@@ -4,6 +4,8 @@ import { useI18n } from "vue-i18n";
 import { getCurrentWindow } from "@tauri-apps/api/window";
 import type { Agent, SmartViewId, ViewId } from "../../types";
 import { SMART_VIEWS, type SmartViewDef } from "../../composables/useSmartViews";
+import { useAppStore } from "../../stores/app";
+import { useProjectsStore } from "../../stores/projects";
 import type {
   FacetCounts,
   IssueFilter,
@@ -34,6 +36,37 @@ const emit = defineEmits<{
 
 const { t } = useI18n();
 const appWindow = getCurrentWindow();
+// v0.4（D5/D9）：侧边栏「项目」分组 = 上下文切换器（全局置顶 + 每项目根一个入口）。
+// 无项目根时整个分组不渲染——侧边栏零变化。
+const appStore = useAppStore();
+const projectsStore = useProjectsStore();
+
+const projectRoots = computed(() => appStore.config?.project_roots ?? []);
+const showProjectGroup = computed(() => projectRoots.value.length > 0);
+
+function rootDisplayName(root: string): string {
+  const parts = root.replace(/\\/g, "/").split("/").filter(Boolean);
+  return parts[parts.length - 1] || root;
+}
+
+/** 该根下的技能数（项目来源去重后的技能数，口径=项目工作区列表） */
+const projectSkillCounts = computed(() => {
+  const map = new Map<string, number>();
+  for (const group of projectsStore.listTargets) {
+    map.set(group.root, group.targets.reduce((sum, target) => sum + target.skill_count, 0));
+  }
+  return map;
+});
+
+function selectGlobalScope() {
+  appStore.setScopeContext("global");
+  emit("select", "all");
+}
+
+function selectProjectScope(root: string) {
+  appStore.setScopeContext({ root });
+  emit("select", "all");
+}
 
 // --- sidebar resize ---
 const sidebarWidth = ref(208);
@@ -73,6 +106,14 @@ const pluginView = computed(() => SMART_VIEWS.find((v) => v.id === "plugins"));
 
 function isActive(view: SmartViewDef): boolean {
   return props.activeView === view.id;
+}
+
+function onLibraryViewSelect(view: SmartViewDef) {
+  // 智能视图是用户作用域语义；处于项目上下文时点击即回到全局
+  if (appStore.isProjectScope && view.id !== "plugins") {
+    appStore.setScopeContext("global");
+  }
+  emit("select", view.id);
 }
 
 function itemStyle(view: SmartViewDef) {
@@ -239,7 +280,7 @@ function handleFilterKeydown(e: KeyboardEvent) {
         class="flex items-center gap-2 rounded-md px-2.5 py-1.5 text-xs cursor-pointer transition-colors hover:bg-[var(--c-surface-hover)]"
         :style="itemStyle(view)"
         :aria-current="isActive(view) ? 'page' : undefined"
-        @click="emit('select', view.id)"
+        @click="onLibraryViewSelect(view)"
       >
         <component :is="view.icon" :size="14" class="shrink-0" />
         <span class="flex-1 truncate text-left">{{ t(view.labelKey) }}</span>
@@ -271,6 +312,44 @@ function handleFilterKeydown(e: KeyboardEvent) {
         <span class="flex-1 truncate text-left">{{ t(pluginView.labelKey) }}</span>
         <span class="text-[11px]" style="color: var(--c-text-tertiary);">{{ counts[pluginView.id] }}</span>
       </button>
+
+      <!-- v0.4：项目分组（D5/D9 上下文切换器）；无项目根不渲染 -->
+      <template v-if="showProjectGroup">
+        <div class="px-2 pb-1.5 pt-5 text-[11px] font-semibold uppercase tracking-wide" style="color: var(--c-text-tertiary);">
+          {{ t("projects.group") }}
+        </div>
+        <button
+          type="button"
+          class="flex items-center gap-2 rounded-md px-2.5 py-1.5 text-xs cursor-pointer transition-colors hover:bg-[var(--c-surface-hover)]"
+          :style="
+            appStore.scopeContext === 'global'
+              ? { background: 'var(--c-primary-light)', color: 'var(--c-primary)', boxShadow: 'inset 3px 0 0 var(--c-primary)' }
+              : { color: 'var(--c-text-secondary)' }
+          "
+          :title="t('projects.globalHint')"
+          @click="selectGlobalScope"
+        >
+          <Globe :size="14" class="shrink-0" />
+          <span class="flex-1 truncate text-left">{{ t("projects.global") }}</span>
+        </button>
+        <button
+          v-for="root in projectRoots"
+          :key="root"
+          type="button"
+          class="flex items-center gap-2 rounded-md px-2.5 py-1.5 text-xs cursor-pointer transition-colors hover:bg-[var(--c-surface-hover)]"
+          :style="
+            appStore.isProjectScope && appStore.scopeRoot === root
+              ? { background: 'var(--c-primary-light)', color: 'var(--c-primary)', boxShadow: 'inset 3px 0 0 var(--c-primary)' }
+              : { color: 'var(--c-text-secondary)' }
+          "
+          :title="root"
+          @click="selectProjectScope(root)"
+        >
+          <Folder :size="14" class="shrink-0" />
+          <span class="flex-1 truncate text-left">{{ rootDisplayName(root) }}</span>
+          <span class="text-[11px]" style="color: var(--c-text-tertiary);">{{ projectSkillCounts.get(root) ?? 0 }}</span>
+        </button>
+      </template>
 
       <!-- 筛选区（可折叠） -->
       <div class="my-2 border-t" style="border-color: color-mix(in srgb, var(--c-border-subtle) 55%, transparent);" />
