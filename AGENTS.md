@@ -126,12 +126,13 @@ $env:CARGO_HOME = "D:\environment\rust\.cargo"
 
 #### 插件市场缓存结构（校准于官方文档与实机数据）
 
-两家 CLI 的缓存层级一致：`plugins/cache/{marketplace}/{plugin}/{version}/skills/{skill}/SKILL.md`。注意：
+两家 CLI 的缓存层级一致：`plugins/cache/{marketplace}/{plugin}/{version}/skills/[{group}/]{skill}/SKILL.md`。注意：
 
 - **多版本并存是常态**：插件更新后旧版本目录保留一段时间（Claude 会被打上 `.orphaned_at` 标记、约 14 天后由官方清扫；Codex 可能出现 `latest`/`local` 等文本版本名，以及 `plugin-install-*` 临时安装目录）。
 - **只扫描活跃版本**：Claude 侧优先读取 `~/.claude/plugins/installed_plugins.json` 的 `installPath`（该文件官方未记载，仅作机会性使用）；无记录或记录失效时跳过孤儿/临时目录取「数值段最高」的版本目录。这是避免同一技能在多个版本下重复展示的关键。
 - **启用状态键格式为 `{plugin}@{marketplace}`**：Claude 读 `~/.claude/settings.json` 的 `enabledPlugins`；Codex 读 `~/.codex/config.toml` 的 `[plugins."name@marketplace"]`。查找时必须用真实插件名精确匹配（市场名 ≠ 插件名，如 `ruflo-core@ruflo`）。
 - **更新检测基于路径重解析**：认领（adopt）写入的 `origin.source_path` 指向当时的版本目录，会随后续插件更新失效；`check_plugin_update` / `update_plugin_skill` 每次先经 `resolve_current_plugin_skill_path` 解析当前活跃路径再比对哈希/复制，插件被卸载时返回明确错误。
+- **`skills` 下可再分功能组**（实机：`mattpocock-skills/1.2.0/skills/engineering/code-review`）：扫描递归，`resolve_current_plugin_skill_path` 重解析活跃版本时必须保留 skills 之后的整段相对子路径，否则「扫描说存在、认领说不存在」；同理版本名也不能按固定层数上溯（用 `plugin_version_dir_name`）。
 - **SkillSource 插件身份字段**：marketplace 来源携带 `plugin_vendor`（claude/codex）/`plugin_marketplace`/`plugin_name`/`plugin_version`，供前端按真实插件分组与版本展示。
 - 官方文档参考：[Claude Code Plugins](https://code.claude.com/docs/en/plugins-reference)、[Codex Plugins](https://developers.openai.com/codex/plugins)。插件缓存定位为**只读镜像**——本工具只做哈希对比提示，不代写其状态文件。
 

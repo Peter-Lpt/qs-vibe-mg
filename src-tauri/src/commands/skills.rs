@@ -449,11 +449,7 @@ fn adopt_plugin_skill_sync(
     // 记录插件身份与实际使用的版本目录，供更新检测重新解析活跃版本
     origin.source_path = Some(resolved_source_path.to_string_lossy().to_string());
     origin.provider = Some(plugin_source.plugin_vendor.clone().unwrap_or_else(|| "plugin".to_string()));
-    origin.version = resolved_source_path
-        .ancestors()
-        .nth(2)
-        .and_then(|p| p.file_name())
-        .map(|n| n.to_string_lossy().to_string())
+    origin.version = plugin_version_dir_name(&resolved_source_path)
         .or_else(|| plugin_source.plugin_version.clone());
     // 清除 command 和 update_command，因为 marketplace 来源不支持命令更新
     origin.command = None;
@@ -941,6 +937,24 @@ fn is_plugin_version_dir(dir: &Path) -> bool {
         .map_or(false, is_version_like_name)
 }
 
+/// 从解析后的插件技能目录提取版本目录名：
+/// cache/{m}/{p}/{version}/skills/[{group}/...]{skill} → Some(version)。
+/// 不能按固定层数上溯（nth(2)）：skills 下可能还有功能分组层，那样会拿到分组名。
+/// 旧布局（{plugin}/skills/{skill}，无版本目录）返回 None。
+fn plugin_version_dir_name(skill_dir: &Path) -> Option<String> {
+    let skills_dir = skill_dir
+        .ancestors()
+        .find(|a| a.file_name().map(|n| n == "skills").unwrap_or(false))?;
+    let version_dir = skills_dir.parent()?;
+    if is_plugin_version_dir(version_dir) {
+        version_dir
+            .file_name()
+            .map(|n| n.to_string_lossy().to_string())
+    } else {
+        None
+    }
+}
+
 /// 版本目录名启发式：纯数字段（"1.0.0" / "26.812.11052"）、
 /// 文本版本标记（local/latest/unknown）或长 hex（commit SHA 前缀，如 f2cbfbefebbf）。
 fn is_version_like_name(name: &str) -> bool {
@@ -965,18 +979,13 @@ fn is_version_like_name(name: &str) -> bool {
 /// 插件更新后版本目录会变化（Claude 旧版本会被打上 .orphaned_at 后清理，
 /// Codex 可能出现新的版本目录），origin.source_path 会随之过期。
 /// 因此每次检查/更新都重新解析，而不是信任过期的路径：
-/// 1. 从旧路径定位 skills 目录与技能文件夹名；
+/// 1. 从旧路径定位 skills 目录与 skills 下的技能相对子路径（含分组层）；
 /// 2. 定位插件根目录——source.path 可能已含版本段
 ///    （cache/{m}/{p}/{version}/skills/{skill}，扫描器只扫活跃版本），
 ///    此时 skills 的父目录是版本目录，需上移到真正的插件根目录 {p}；
 /// 3. Claude 优先用官方 installed_plugins.json 的 installPath，否则取最高非孤儿版本；
 ///    Codex 跳过临时/孤儿目录后取最高版本。
 fn resolve_current_plugin_skill_path(origin_source_path: &Path) -> Result<std::path::PathBuf, String> {
-    let skill_folder = origin_source_path
-        .file_name()
-        .map(|n| n.to_string_lossy().to_string())
-        .ok_or_else(|| "无效的插件来源路径".to_string())?;
-
     let mut skills_dir: Option<&Path> = None;
     for ancestor in origin_source_path.ancestors() {
         if ancestor.file_name().map(|n| n == "skills").unwrap_or(false) {
@@ -985,6 +994,16 @@ fn resolve_current_plugin_skill_path(origin_source_path: &Path) -> Result<std::p
         }
     }
     let skills_dir = skills_dir.ok_or_else(|| "来源路径不在插件 skills 目录内".to_string())?;
+    // F26-2：skills 段之后到技能文件夹的相对子路径。扫描器递归扫 skills，而部分插件
+    // 在 skills 下再按功能分组（cache/{m}/{p}/{v}/skills/{group}/{skill}，实机：
+    // mattpocock-skills 的 skills/engineering/code-review）。只取 file_name 会丢掉分组段，
+    // 拼出 {v}/skills/{skill} 而解析失败（真实报错：No valid plugin source found for
+    // skill code-review）。
+    let rel_in_skills = origin_source_path
+        .strip_prefix(skills_dir)
+        .ok()
+        .filter(|rel| !rel.as_os_str().is_empty())
+        .ok_or_else(|| "无效的插件来源路径".to_string())?;
     let immediate_root = skills_dir
         .parent()
         .ok_or_else(|| "无法定位插件根目录".to_string())?;
@@ -1022,12 +1041,7 @@ fn resolve_current_plugin_skill_path(origin_source_path: &Path) -> Result<std::p
     // 旧布局下 resolved 就是 plugin_root/skills/{skill} 本身，不再二次拼接 skills
     let has_version_dirs = !pick_active_version_dirs(plugin_root).is_empty();
     if !has_version_dirs {
-        let legacy = skills_dir.join(
-            origin_source_path
-                .file_name()
-                .map(|n| n.to_string_lossy().to_string())
-                .unwrap_or_default(),
-        );
+        let legacy = skills_dir.join(rel_in_skills);
         if legacy.join("SKILL.md").exists() {
             return Ok(legacy);
         }
@@ -1048,7 +1062,7 @@ fn resolve_current_plugin_skill_path(origin_source_path: &Path) -> Result<std::p
         fallback_pick().ok_or_else(|| format!("插件已从市场卸载：{}", plugin_root.display()))?
     };
 
-    let resolved = version_dir.join("skills").join(&skill_folder);
+    let resolved = version_dir.join("skills").join(rel_in_skills);
     if !resolved.exists() {
         return Err(format!(
             "插件当前版本中不存在该技能：{}",
@@ -1152,12 +1166,7 @@ fn update_plugin_skill(
 
     // 刷新溯源：指向实际使用的版本目录
     origin.source_path = Some(resolved_source.to_string_lossy().to_string());
-    origin.version = resolved_source
-        .ancestors()
-        .nth(2)
-        .and_then(|p| p.file_name())
-        .map(|n| n.to_string_lossy().to_string())
-        .or_else(|| origin.version.clone());
+    origin.version = plugin_version_dir_name(&resolved_source).or_else(|| origin.version.clone());
     origin.last_checked_at = Some(datetime::chrono_now());
     write_skill_origin(skill_path, origin)?;
 
@@ -3783,6 +3792,62 @@ mod tests {
         let source = plugin_root.join("1.0.16").join("skills").join("chart-gen");
         let resolved = resolve_current_plugin_skill_path(&source).expect("Codex 版本化路径应解析成功");
         assert_eq!(resolved, source);
+    }
+
+    #[test]
+    fn resolve_plugin_skill_path_nested_group_layout() {
+        // 部分插件在 skills 下再按功能分组：cache/{m}/{p}/{v}/skills/{group}/{skill}
+        //（实机：mattpocock-skills 的 skills/engineering/code-review）。扫描器递归可发现
+        // 这类技能，resolve 也必须保留分组段，否则同一目录「扫描说存在、认领说不存在」
+        //（真实报错：No valid plugin source found for skill code-review）。
+        let _guard = crate::utils::test_env::env_lock();
+        let cache = FakeClaudeCache::new();
+        std::env::set_var("CLAUDE_CONFIG_DIR", &cache.root);
+
+        let plugin_root = cache
+            .root
+            .join("plugins")
+            .join("cache")
+            .join("mattpocock")
+            .join("mattpocock-skills");
+        let nested_skill = |version: &str| {
+            plugin_root
+                .join(version)
+                .join("skills")
+                .join("engineering")
+                .join("code-review")
+        };
+        for version in ["1.1.0", "1.2.0"] {
+            fs::create_dir_all(nested_skill(version)).unwrap();
+            fs::write(
+                nested_skill(version).join("SKILL.md"),
+                "---\nname: code-review\ndescription: x\n---\n",
+            )
+            .unwrap();
+        }
+        // 旧版本打孤儿标记：应重解析到活跃版本 1.2.0 下的同组路径
+        fs::write(plugin_root.join("1.1.0").join(".orphaned_at"), "").unwrap();
+
+        let resolved = resolve_current_plugin_skill_path(&nested_skill("1.1.0"))
+            .expect("分组布局的过期版本路径应解析到活跃版本");
+        assert_eq!(resolved, nested_skill("1.2.0"));
+    }
+
+    #[test]
+    fn plugin_version_dir_name_skips_group_levels() {
+        // 溯源里的版本名不能按固定层数上溯：分组布局下 nth(2) 会拿到分组名
+        let root = std::env::temp_dir().join(format!("qs-vibe-mg-ver-{}", Uuid::new_v4()));
+        let nested = root.join("cache/mkt/plugin/1.2.0/skills/engineering/code-review");
+        let flat = root.join("cache/mkt/plain/2.0.0/skills/solo");
+        let legacy = root.join("cache/mkt/old-plugin/skills/solo");
+        for dir in [&nested, &flat, &legacy] {
+            fs::create_dir_all(dir).unwrap();
+        }
+
+        assert_eq!(plugin_version_dir_name(&nested).as_deref(), Some("1.2.0"));
+        assert_eq!(plugin_version_dir_name(&flat).as_deref(), Some("2.0.0"));
+        assert_eq!(plugin_version_dir_name(&legacy), None);
+        let _ = fs::remove_dir_all(&root);
     }
 }
 
