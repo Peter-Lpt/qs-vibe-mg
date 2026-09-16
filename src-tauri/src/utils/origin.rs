@@ -244,11 +244,20 @@ pub fn probe_git_origin(path: &Path) -> Option<GitProbe> {
     })
 }
 
-pub fn git_status_clean(path: &Path) -> Result<bool, VibeError> {
+/// 列出 `path` **子树内**的未提交变更，返回变更路径（相对仓库根）。
+///
+/// 必须带 `-- .` 路径限定：Git 源仓库常是 monorepo（一个仓库放多个插件/技能，
+/// 如 plugin-marketplace/r-d-center 下的 java-audit、vision、wps-docs），
+/// 不加限定时仓库别处的脏文件会让所有技能更新一起被拦（真实报错：
+/// 更新 java-thread-audit 失败，而它自己目录是干净的）。
+/// 真会被本次更新覆盖的冲突文件，`git pull --ff-only` 自己会拒绝，不会丢改动。
+///
+/// `path` 为仓库根时行为与全仓库检查一致。
+pub fn git_dirty_paths(path: &Path) -> Result<Vec<String>, VibeError> {
     let output = Command::new("git")
         .arg("-C")
         .arg(path)
-        .args(["status", "--porcelain"])
+        .args(["status", "--porcelain", "--", "."])
         .output()
         .map_err(VibeError::Io)?;
 
@@ -259,7 +268,14 @@ pub fn git_status_clean(path: &Path) -> Result<bool, VibeError> {
         )));
     }
 
-    Ok(String::from_utf8_lossy(&output.stdout).trim().is_empty())
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    // porcelain v1 每行格式为「两列状态码 + 空格 + 路径」，只保留路径部分
+    Ok(stdout
+        .lines()
+        .map(|line| line.splitn(2, ' ').nth(1).unwrap_or(line).trim())
+        .filter(|line| !line.is_empty())
+        .map(String::from)
+        .collect())
 }
 
 pub fn git_pull_ff_only(path: &Path) -> Result<(), VibeError> {
@@ -571,15 +587,75 @@ mod tests {
         assert_eq!(origin.refresh_command.as_deref(), Some("npx my-skill"));
     }
 
-    #[test]
-    fn write_and_read_sidecar_origin() {
-        let dir = std::env::temp_dir().join(format!(
-            "vibe_origin_sidecar_{}",
+    fn temp_dir(tag: &str) -> PathBuf {
+        std::env::temp_dir().join(format!(
+            "vibe_{}_{}",
+            tag,
             std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)
                 .unwrap()
                 .as_nanos()
-        ));
+        ))
+    }
+
+    fn git_ok(dir: &Path, args: &[&str]) {
+        let output = Command::new("git")
+            .arg("-C")
+            .arg(dir)
+            .args(args)
+            .output()
+            .expect("git should start");
+        assert!(
+            output.status.success(),
+            "git {:?} failed: {}",
+            args,
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+
+    #[test]
+    fn git_dirty_paths_is_scoped_to_the_requested_subtree() {
+        // 回归：monorepo 源仓库（一个仓库放多个插件）中别处的脏文件不应计入本技能的脏检查
+        let root = temp_dir("dirty_scope");
+        let skill = root.join("plugins/java-audit/skills/java-thread-audit");
+        let other = root.join("plugins/vision/mcp");
+        fs::create_dir_all(&skill).unwrap();
+        fs::create_dir_all(&other).unwrap();
+        fs::write(skill.join("SKILL.md"), "---\nname: a\n---\n").unwrap();
+        fs::write(other.join("vision-mcp.ts"), "export const x = 1;\n").unwrap();
+
+        git_ok(&root, &["init", "-b", "main"]);
+        git_ok(&root, &["config", "user.email", "t@example.com"]);
+        git_ok(&root, &["config", "user.name", "t"]);
+        git_ok(&root, &["add", "."]);
+        git_ok(&root, &["commit", "-m", "initial"]);
+
+        // 1) 无关子目录 modified → 本技能子树干净
+        fs::write(other.join("vision-mcp.ts"), "export const x = 2;\n").unwrap();
+        assert!(git_dirty_paths(&skill).unwrap().is_empty());
+
+        // 2) 本技能子目录 modified → 列出变更路径（相对仓库根）
+        fs::write(skill.join("SKILL.md"), "---\nname: a\ndescription: dirty\n---\n").unwrap();
+        let dirty = git_dirty_paths(&skill).unwrap();
+        assert_eq!(dirty.len(), 1);
+        assert!(dirty[0].replace('\\', "/").ends_with("java-thread-audit/SKILL.md"));
+
+        // 3) 本技能子目录新增未跟踪文件同样计入
+        fs::write(skill.join("notes.md"), "x\n").unwrap();
+        fs::write(other.join("vision-mcp.ts"), "export const x = 1;\n").unwrap();
+        let dirty = git_dirty_paths(&skill).unwrap();
+        assert_eq!(dirty.len(), 2);
+
+        // 4) 仓库根上检查 → 全仓库口径不变
+        fs::write(other.join("vision-mcp.ts"), "export const x = 3;\n").unwrap();
+        assert_eq!(git_dirty_paths(&root).unwrap().len(), 3);
+
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn write_and_read_sidecar_origin() {
+        let dir = temp_dir("origin_sidecar");
         let skill_dir = dir.join("skill");
         fs::create_dir_all(&skill_dir).unwrap();
 

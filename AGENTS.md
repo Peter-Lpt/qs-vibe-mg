@@ -52,7 +52,7 @@ $env:CARGO_HOME = "D:\environment\rust\.cargo"
 - `manage/`（核心工作区）：
   - `ProjectWorkspace.vue`：v0.4 项目工作区（项目上下文主界面：列表隔离、六态徽章+状态驱动动作、可从库分发分区、隐式目标批量、子目录解析与记忆）
   - `SkillsView.vue`：主组合视图——顶部统计卡、筛选中心（关键词防抖、排序、按问题/状态/来源/Agent 分面，逻辑在 `manageFilters.ts`）、`IssueRepairPanel`（冲突/断链/重复修复入口）、技能列表 `SkillRow`（可展开为 `SkillDetail`）、底部批量操作条、`InstallDialog`、回到顶部。
-  - `PluginSkillsView.vue`：Plugin 技能独立视图（认领/更新/启用状态）。
+  - `PluginSkillsView.vue`：Plugin 技能独立视图（认领/更新/启用状态）。分组为厂商（Claude/Codex）→ **市场**（缓存一级目录）→ 技能，市场内多插件时组头计插件数、行内标插件名。默认隐藏已认领（在库）与已分发到项目的项，仅以提示条点名被隐藏的市场并提供一键展开；搜索关键词时不排除这类项（否则整市场全部已认领＝连市场名一起消失，看起来像没扫到）。
 - `history/`：`HistoryTab.vue`（撤销/重做时间线）。
 - `settings/`：`SettingsPage.vue`（含内联的自定义 Agent 增删改）。
 - `common/`：`ConfirmDialog`、`EmptyState`、`SkeletonCard`、`ToastContainer`。
@@ -75,7 +75,7 @@ $env:CARGO_HOME = "D:\environment\rust\.cargo"
   - `preview_skill` / `preview_skill_at_path`（路径沙箱：仅允许读取 vibe/agent/项目根内文件）。
   - `check_skill_update` / `check_all_skill_updates` —— 对 git 来源做远程 commit 比对（带 30s fetch 超时）。
   - `install_skill_from_source` —— 支持 folder / git / command 三种来源（`install_skill` 已废弃不注册）；安装前对来源做 git URL scheme 白名单与 frontmatter `name` 纯名校验；`reference=true` 以 symlink 引用源码，否则复制；写入 `SkillOrigin` 溯源。
-  - `update_skill` —— git 来源 `git pull --ff-only`（冲突时要求 force），命令来源执行 `update_command`；更新前快照到 `.trash/pre-update/` 并记录 `Update` 历史（undo 可回滚更新前内容）。
+  - `update_skill` —— git 来源 `git pull --ff-only`（冲突时要求 force），未提交检查按 `git status --porcelain -- .` 限定在技能自身子树（monorepo 源仓库别处的脏文件不阻塞更新），命令来源执行 `update_command`；更新前快照到 `.trash/pre-update/` 并记录 `Update` 历史（undo 可回滚更新前内容）。
   - `delete_library_skill` —— 先快照到 `.trash/` 再删除，并清理各 agent 上的链接。
   - `detect_issues`；`load_update_checks`（读取上次落盘的更新检测结果）。
 - `project.rs`（v0.4 项目作用域，核心新增）：`list_project_targets`（config.project_roots × **启用 agent 派生的项目子目录** 只读派生，不进配置/agents；派生集＝`enabled && project_subdir=Some` 的 agent 目录 ∪ 通用裸 `skills`，见下）；`sync_library_to_project`（copy-first 分发/更新：mode 默认取 `project_deploy_mode_default`，项目 symlink 禁 junction 回退，漂移需 force、先快照 `.trash/project-deploys/`，幂等显式返回）；`adopt_project_skill_to_library`（并入库默认保留项目文件；link_mode=并入并转链单一历史变体；库位为链接时拒绝 force 覆盖——reference 安装保护）；`detach_project_link`（摘链回独立副本）；`batch_project_link_action`（deploy/import/detach/remove 单技能×多目标，无 force）；`remove_project_copy`。历史条目以 `target_root`/`target_subdir` 结构化字段承载项目目标（agent_id 保持 agent 专用）。
@@ -132,6 +132,7 @@ $env:CARGO_HOME = "D:\environment\rust\.cargo"
 - **只扫描活跃版本**：Claude 侧优先读取 `~/.claude/plugins/installed_plugins.json` 的 `installPath`（该文件官方未记载，仅作机会性使用）；无记录或记录失效时跳过孤儿/临时目录取「数值段最高」的版本目录。这是避免同一技能在多个版本下重复展示的关键。
 - **启用状态键格式为 `{plugin}@{marketplace}`**：Claude 读 `~/.claude/settings.json` 的 `enabledPlugins`；Codex 读 `~/.codex/config.toml` 的 `[plugins."name@marketplace"]`。查找时必须用真实插件名精确匹配（市场名 ≠ 插件名，如 `ruflo-core@ruflo`）。
 - **更新检测基于路径重解析**：认领（adopt）写入的 `origin.source_path` 指向当时的版本目录，会随后续插件更新失效；`check_plugin_update` / `update_plugin_skill` 每次先经 `resolve_current_plugin_skill_path` 解析当前活跃路径再比对哈希/复制，插件被卸载时返回明确错误。
+- **市场批量更新按溯源派发**：`update_plugin_skills_from_marketplace` 以 `list_plugin_skills_sync()`（即插件页口径，`/cache/{marketplace}/` 路径段命中）枚举已认领行，再按该行库内技能的溯源 method 派发：marketplace → `update_plugin_skill`（从缓存复制），其余（git/命令）→ `apply_skill_update`（不传 force）。旧实现仅挑 method==marketplace 的项，导致从 monorepo git 源引用安装的技能（如 java-thread-audit）被静默跳过，点完仍显示「有更新」。
 - **`skills` 下可再分功能组**（实机：`mattpocock-skills/1.2.0/skills/engineering/code-review`）：扫描递归，`resolve_current_plugin_skill_path` 重解析活跃版本时必须保留 skills 之后的整段相对子路径，否则「扫描说存在、认领说不存在」；同理版本名也不能按固定层数上溯（用 `plugin_version_dir_name`）。
 - **SkillSource 插件身份字段**：marketplace 来源携带 `plugin_vendor`（claude/codex）/`plugin_marketplace`/`plugin_name`/`plugin_version`，供前端按真实插件分组与版本展示。
 - 官方文档参考：[Claude Code Plugins](https://code.claude.com/docs/en/plugins-reference)、[Codex Plugins](https://developers.openai.com/codex/plugins)。插件缓存定位为**只读镜像**——本工具只做哈希对比提示，不代写其状态文件。

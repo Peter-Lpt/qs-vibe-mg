@@ -23,7 +23,7 @@ use crate::utils::fs as vibe_fs;
 use crate::utils::fs::{copy_dir_all, copy_skill_dir_all};
 use crate::utils::history::{record_action, record_action_with_source};
 use crate::utils::origin::{
-    build_command_origin, build_git_origin, build_install_origin, git_pull_ff_only, git_status_clean,
+    build_command_origin, build_git_origin, build_install_origin, git_dirty_paths, git_pull_ff_only,
     normalize_source_method, probe_git_origin, read_skill_origin, refresh_git_origin,
     run_update_command, trust_level_for, update_status_for, write_skill_origin,
     write_skill_origin_sidecar, SOURCE_METHOD_GIT, SOURCE_METHOD_LOCAL_FOLDER,
@@ -1175,6 +1175,24 @@ fn update_plugin_skill(
 
 /// 批量更新同一 marketplace 的所有 plugin skills
 /// 当一个 plugin 更新时，同一来源的其他 plugin 也会被更新
+/// 市场批量更新里，单个已认领技能的更新动作派发。
+/// 语义与该行的「有更新」判定同源（都看库内溯源）：
+/// - method=marketplace → 从插件缓存复制当前活跃版本；
+/// - 其余（git / 命令 / 本地目录）→ 走库内「更新」同一实现（引用安装的
+///   monorepo 技能，其市场源就是那个 git 仓库，pull 才是它的更新方式）。
+fn update_adopted_skill_from_marketplace(
+    skill_path: &Path,
+    skill_id: &str,
+    origin: &crate::models::origin::SkillOrigin,
+) -> Result<(), VibeError> {
+    if normalize_source_method(&origin.method) == SOURCE_METHOD_MARKETPLACE {
+        let mut plugin_origin = origin.clone();
+        update_plugin_skill(skill_path, skill_id, &mut plugin_origin)
+    } else {
+        apply_skill_update(skill_path, skill_id, false)
+    }
+}
+
 #[tauri::command]
 pub async fn update_plugin_skills_from_marketplace(marketplace: String) -> Result<Vec<String>, VibeError> {
     tauri::async_runtime::spawn_blocking(move || update_plugin_skills_from_marketplace_sync(marketplace))
@@ -1184,39 +1202,43 @@ pub async fn update_plugin_skills_from_marketplace(marketplace: String) -> Resul
 
 fn update_plugin_skills_from_marketplace_sync(marketplace: String) -> Result<Vec<String>, VibeError> {
     let vibe_dir = vibe_skills_dir()?;
-    let all_skills = list_skills_sync()?;
+    // 枚举口径与插件页一致：该市场缓存目录下出现过的技能。
+    // 旧实现从 list_skills_sync 的溯源里只找 method==marketplace 且 source_path 命中该市场的项，
+    // 于是「从 monorepo git 源引用安装」的行（如 java-thread-audit）被静默跳过：
+    // 页面显示「有更新」、点「更新此市场」返回 0 个却提示成功，徽章永远不消失。
+    let plugin_skills = list_plugin_skills_sync()?;
+    let needle = format!("/cache/{}/", marketplace);
     let mut updated_ids = Vec::new();
 
-    // 找到所有来自该 marketplace 的 plugin skills
-    // 用路径段精确匹配（/cache/{marketplace}/），避免子串误伤（如 "ruflo" 匹配到别的目录）
-    let marketplace_skills: Vec<&Skill> = all_skills.iter().filter(|s| {
-        s.sources.iter().any(|source| {
-            source.origin.as_ref().map_or(false, |o| {
-                normalize_source_method(&o.method) == SOURCE_METHOD_MARKETPLACE
-                    && o.source_path.as_ref().map_or(false, |p| {
-                        p.replace('\\', "/").contains(&format!("/cache/{}/", marketplace))
-                    })
-            })
+    let marketplace_skills: Vec<&Skill> = plugin_skills
+        .iter()
+        .filter(|s| {
+            s.sources
+                .iter()
+                .any(|source| source.path.replace('\\', "/").contains(&needle))
         })
-    }).collect();
+        .collect();
 
     for skill in marketplace_skills {
-        let skill_path = vibe_dir.join(&skill.id);
-        let Some(source) = skill.sources.iter().find(|s| s.from == "vibe-lib") else {
+        if !skill.adopted {
+            // 未认领（中心库无副本）→ 没有可更新的对象
             continue;
-        };
-        let Some(origin) = source.origin.as_ref() else {
+        }
+        let skill_path = vibe_dir.join(&skill.id);
+        let Some(library_origin) = read_skill_origin(&skill_path) else {
+            // 无溯源（手工放入的目录）→ 无法判定来源，保持原样
             continue;
         };
 
-        let mut origin_clone = origin.clone();
         // H5：批量市场更新同样先快照后记账，保证可撤销
         let pre_snapshot = if skill_path.is_dir() && !vibe_fs::is_link(&skill_path) {
             snapshot_pre_update(&vibe_dir, &skill_path, &skill.id).ok()
         } else {
             None
         };
-        match update_plugin_skill(&skill_path, &skill.id, &mut origin_clone) {
+        // 按技能自身来源派发（与页面「有更新」判定同源）
+        let applied = update_adopted_skill_from_marketplace(&skill_path, &skill.id, &library_origin);
+        match applied {
             Ok(()) => {
                 if let Some(snapshot) = pre_snapshot {
                     if let Err(e) = record_action_with_source(
@@ -2282,11 +2304,28 @@ fn update_from_git_source(
         )));
     }
 
-    if !force && !git_status_clean(source_path)? {
-        return Err(VibeError::Conflict {
-            skill_id: skill_id.to_string(),
-            details: "Git 源仓库存在未提交修改，请先处理本地变更或传入 force".to_string(),
-        });
+    if !force {
+        // 只看技能自身子树的未提交变更（monorepo 源仓库别处的脏文件不阻塞更新）
+        let dirty = git_dirty_paths(source_path)?;
+        if !dirty.is_empty() {
+            let shown = dirty
+                .iter()
+                .take(3)
+                .cloned()
+                .collect::<Vec<_>>()
+                .join("、");
+            let suffix = if dirty.len() > 3 {
+                format!(" 等 {} 项", dirty.len())
+            } else {
+                String::new()
+            };
+            return Err(VibeError::Conflict {
+                skill_id: skill_id.to_string(),
+                details: format!(
+                    "Git 源中该技能存在未提交修改：{shown}{suffix}，请先提交或还原后重试"
+                ),
+            });
+        }
     }
 
     git_pull_ff_only(source_path)?;
@@ -3461,6 +3500,190 @@ mod tests {
     }
 
     #[test]
+    fn update_git_source_ignores_unrelated_dirty_files_in_monorepo() {
+        // 回归：Git 源是 monorepo（一个仓库放多个插件）时，仓库其他位置的未提交修改
+        // 不应拦住本技能的更新（真实报错：更新 java-thread-audit 失败，脏文件在 plugins/vision 下）。
+        // 但技能自身子目录未提交时仍必须拦。
+        let root = std::env::temp_dir().join(format!("qs-vibe-mg-monorepo-update-{}", Uuid::new_v4()));
+        let remote = root.join("remote");
+        let source = root.join("source");
+        let skill_src_rel = "plugins/java-audit/skills/java-thread-audit";
+        let skill_src = source.join(skill_src_rel);
+        let dest = root.join("library-skill");
+        fs::create_dir_all(remote.join(skill_src_rel)).unwrap();
+        fs::create_dir_all(remote.join("plugins/vision/mcp")).unwrap();
+        fs::write(
+            remote.join(skill_src_rel).join("SKILL.md"),
+            "---\nname: java-thread-audit\ndescription: initial\n---\n",
+        )
+        .unwrap();
+        fs::write(remote.join("plugins/vision/mcp").join("vision-mcp.ts"), "export const x = 1;\n").unwrap();
+
+        git(&remote, &["init", "-b", "main"]);
+        git(&remote, &["config", "user.email", "mock@example.com"]);
+        git(&remote, &["config", "user.name", "mock"]);
+        git(&remote, &["add", "."]);
+        git(&remote, &["commit", "-m", "initial"]);
+        let output = Command::new("git")
+            .args(["clone", "-q"])
+            .arg(&remote)
+            .arg(&source)
+            .output()
+            .unwrap();
+        assert!(output.status.success());
+
+        // 本地仓库其他插件有未提交修改，技能自身目录干净
+        fs::write(source.join("plugins/vision/mcp").join("vision-mcp.ts"), "export const x = 2;\n").unwrap();
+        // 远端技能有更新（不碰脏文件）
+        fs::write(
+            remote.join(skill_src_rel).join("SKILL.md"),
+            "---\nname: java-thread-audit\ndescription: updated\n---\n",
+        )
+        .unwrap();
+        git(&remote, &["add", "."]);
+        git(&remote, &["commit", "-m", "skill update"]);
+
+        fs::create_dir_all(&dest).unwrap();
+        fs::write(
+            dest.join("SKILL.md"),
+            "---\nname: java-thread-audit\ndescription: initial\n---\n",
+        )
+        .unwrap();
+
+        let mut origin = crate::models::origin::SkillOrigin {
+            method: SOURCE_METHOD_GIT.to_string(),
+            provider: Some("local".to_string()),
+            url: Some(remote.to_string_lossy().to_string()),
+            commit: git_output(&source, &["rev-parse", "HEAD"]),
+            branch: Some("main".to_string()),
+            installed_at: datetime::chrono_now(),
+            installed_by: Some("test".to_string()),
+            trust_level: "explicit".to_string(),
+            source_path: Some(skill_src.to_string_lossy().to_string()),
+            command: None,
+            update_command: Some("git pull --ff-only".to_string()),
+            refresh_command: Some("git pull --ff-only".to_string()),
+            package_name: None,
+            version: None,
+            sync_mode: Some("copy".to_string()),
+            last_checked_at: None,
+        };
+
+        update_from_git_source(&dest, "java-thread-audit", &mut origin, false)
+            .expect("无关位置脏文件不应阻塞更新");
+        assert!(fs::read_to_string(dest.join("SKILL.md")).unwrap().contains("description: updated"));
+
+        // 技能自身子目录未提交 → 仍然 Conflict（错误里带上变更文件）
+        fs::write(
+            skill_src.join("SKILL.md"),
+            "---\nname: java-thread-audit\ndescription: local-wip\n---\n",
+        )
+        .unwrap();
+        let err = update_from_git_source(&dest, "java-thread-audit", &mut origin, false)
+            .expect_err("技能自身未提交修改时不应静默覆盖");
+        match err {
+            VibeError::Conflict { details, .. } => {
+                assert!(details.contains("未提交修改"), "实际：{details}");
+                assert!(
+                    details.replace('\\', "/").contains("java-thread-audit/SKILL.md"),
+                    "报错应列出具体脏文件，实际：{details}"
+                );
+            }
+            other => panic!("期望 Conflict，实际：{other:?}"),
+        }
+        // force 继续推进（此时 pull 无新提交，源工作区内容被当作事实来源）
+        update_from_git_source(&dest, "java-thread-audit", &mut origin, true)
+            .expect("force 应跳过前置脏检查");
+        assert!(fs::read_to_string(dest.join("SKILL.md")).unwrap().contains("description: local-wip"));
+
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn marketplace_update_also_refreshes_git_sourced_skill() {
+        // 回归：插件页「更新此市场」对从 monorepo git 源引用安装的已认领技能也必须生效。
+        // 旧实现只挑溯源 method==marketplace 的项，这类行被静默跳过：
+        // 页面一直显示「有更新」，点了却返回 0 个并提示成功。
+        let root = std::env::temp_dir().join(format!("qs-vibe-mg-mp-git-update-{}", Uuid::new_v4()));
+        let remote = root.join("remote");
+        let source = root.join("source");
+        let skill_rel = "plugins/java-audit/skills/java-thread-audit";
+        let library_dir = root.join("library");
+        let library_link = library_dir.join("java-thread-audit");
+
+        fs::create_dir_all(remote.join(skill_rel)).unwrap();
+        fs::write(
+            remote.join(skill_rel).join("SKILL.md"),
+            "---\nname: java-thread-audit\ndescription: initial\n---\n",
+        )
+        .unwrap();
+        git(&remote, &["init", "-b", "main"]);
+        git(&remote, &["config", "user.email", "mock@example.com"]);
+        git(&remote, &["config", "user.name", "mock"]);
+        git(&remote, &["add", "."]);
+        git(&remote, &["commit", "-m", "initial"]);
+        let output = Command::new("git")
+            .args(["clone", "-q"])
+            .arg(&remote)
+            .arg(&source)
+            .output()
+            .unwrap();
+        assert!(output.status.success());
+
+        // 库条目 = symlink 指向 git 工作区里的技能子目录（引用安装），溯源走 sidecar
+        fs::create_dir_all(&library_dir).unwrap();
+        vibe_fs::create_symlink(&source.join(skill_rel), &library_link).expect("symlink 创建失败");
+        let origin = crate::models::origin::SkillOrigin {
+            method: SOURCE_METHOD_GIT.to_string(),
+            provider: Some("local".to_string()),
+            url: Some(remote.to_string_lossy().to_string()),
+            commit: git_output(&source, &["rev-parse", "HEAD"]),
+            branch: Some("main".to_string()),
+            installed_at: datetime::chrono_now(),
+            installed_by: Some("test".to_string()),
+            trust_level: "explicit".to_string(),
+            source_path: Some(source.join(skill_rel).to_string_lossy().to_string()),
+            command: None,
+            update_command: Some("git pull --ff-only".to_string()),
+            refresh_command: Some("git pull --ff-only".to_string()),
+            package_name: None,
+            version: None,
+            sync_mode: Some("reference".to_string()),
+            last_checked_at: None,
+        };
+        write_skill_origin_sidecar(&library_link, &origin).unwrap();
+
+        // 市场上游发布新版本
+        fs::write(
+            remote.join(skill_rel).join("SKILL.md"),
+            "---\nname: java-thread-audit\ndescription: updated\n---\n",
+        )
+        .unwrap();
+        git(&remote, &["add", "."]);
+        git(&remote, &["commit", "-m", "skill update"]);
+
+        update_adopted_skill_from_marketplace(&library_link, "java-thread-audit", &origin)
+            .expect("git 来源的已认领技能也应被市场更新拉动");
+
+        assert!(
+            fs::read_to_string(library_link.join("SKILL.md"))
+                .unwrap()
+                .contains("description: updated"),
+            "引用安装的内容应随 pull 前进"
+        );
+        let refreshed = read_skill_origin(&library_link).expect("溯源应仍在 sidecar 可读");
+        assert!(refreshed.last_checked_at.is_some());
+        assert_eq!(
+            refreshed.commit,
+            git_output(&source, &["rev-parse", "HEAD"]),
+            "溯源 commit 应刷新到 pull 后的 HEAD"
+        );
+
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
     fn is_skills_cli_token_matches_versioned() {
         assert!(is_skills_cli_token("skills"));
         assert!(is_skills_cli_token("skills@latest"));
@@ -4097,3 +4320,4 @@ mod project_scope_tests {
     }
 
 }
+

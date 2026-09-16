@@ -133,13 +133,15 @@ function getMarketplaceName(skill: Skill): string | null {
   return getPluginMeta(skill).marketplace || null;
 }
 
-// ── 分组：厂商（Claude/Codex）→ 插件 → 技能 三级结构 ───────────
+// ── 分组：厂商（Claude/Codex）→ 市场 → 技能 ───────────
+// 以市场（缓存一级目录）为分组单位：同一市场的插件共享一个 git 源，
+// 「更新此市场全部插件」等动作也是以市场为粒度，按插件分组会把它们拆散。
 interface PluginGroup {
   key: string;
-  /** 展示名：插件名（如 browser / ruflo-core），厂商由上级分组承担 */
+  /** 展示名：市场名（如 r-d-center / coe-skills），厂商由上级分组承担 */
   label: string;
-  /** 市场名（与插件名不同时在组头展示 @marketplace） */
-  marketplace: string;
+  /** 该市场下的插件名（多于 1 个时组头提示，行内标注具体插件） */
+  pluginNames: string[];
   skills: Skill[];
 }
 
@@ -165,7 +167,7 @@ function vendorStatName(vendor: string): string {
   return vendorDisplayName(key);
 }
 
-/** 过滤 + 按厂商/插件两级分组 */
+/** 过滤 + 按厂商/市场两级分组 */
 const vendorSections = computed<VendorSection[]>(() => {
   const list = filteredSkills.value;
   const byVendor = new Map<PluginMeta["vendor"], Map<string, PluginGroup>>();
@@ -173,21 +175,35 @@ const vendorSections = computed<VendorSection[]>(() => {
     const meta = getPluginMeta(skill);
     if (!byVendor.has(meta.vendor)) byVendor.set(meta.vendor, new Map());
     const groups = byVendor.get(meta.vendor)!;
-    // 同一插件可能出现在多个市场（罕见）；key 含市场避免错误合并
-    const key = `${meta.marketplace}/${meta.pluginName}`;
+    const key = meta.marketplace || "unknown";
     if (!groups.has(key)) {
-      groups.set(key, { key, label: meta.pluginName, marketplace: meta.marketplace, skills: [] });
+      groups.set(key, { key, label: key, pluginNames: [], skills: [] });
     }
-    groups.get(key)!.skills.push(skill);
+    const group = groups.get(key)!;
+    group.skills.push(skill);
+    if (meta.pluginName && !group.pluginNames.includes(meta.pluginName)) {
+      group.pluginNames.push(meta.pluginName);
+    }
   }
   return [...byVendor.entries()]
     .sort((a, b) => VENDOR_ORDER[a[0]] - VENDOR_ORDER[b[0]])
-    .map(([vendor, groups]) => ({
-      key: vendor,
-      name: vendorDisplayName(vendor),
-      groups: [...groups.values()].sort((a, b) => a.label.localeCompare(b.label)),
-      total: [...groups.values()].reduce((sum, g) => sum + g.skills.length, 0),
-    }));
+    .map(([vendor, groups]) => {
+      const sectionGroups = [...groups.values()].map((group) => {
+        // 同一市场内先把同插件的行排在一起，再按技能名排
+        group.skills.sort(
+          (a, b) =>
+            getPluginMeta(a).pluginName.localeCompare(getPluginMeta(b).pluginName) ||
+            a.name.localeCompare(b.name)
+        );
+        return group;
+      });
+      return {
+        key: vendor,
+        name: vendorDisplayName(vendor),
+        groups: sectionGroups.sort((a, b) => a.label.localeCompare(b.label)),
+        total: sectionGroups.reduce((sum, g) => sum + g.skills.length, 0),
+      };
+    });
 });
 
 // 头部统计：按厂商拆分的技能数（始终基于全量，不随搜索抖动）
@@ -199,14 +215,19 @@ const vendorStats = computed(() =>
   }, {})
 );
 
+// 搜索时强制全展开（也让已认领命中项可见）；清空后恢复记忆的折叠/隐藏状态
+const searching = computed(() => searchQuery.value.trim().length > 0);
+
 const filteredSkills = computed(() => {
   let list = pluginSkills.value;
-  if (!showAdopted.value) {
-    // 默认视图排除：已认领（在库）或已认领/分发到项目的项（评审 P1-3：
-    // 已部署项若仍当未认领展示，重复认领到同位置会撞后端 D4 同名冲突）
+  const query = searchQuery.value.trim().toLowerCase();
+  // 默认视图排除：已认领（在库）或已认领/分发到项目的项（评审 P1-3：
+  // 已部署项若仍当未认领展示，重复认领到同位置会撞后端 D4 同名冲突）。
+  // 但搜索是显式查找，不排除：某市场的技能全部已认领时，整组会连同市场名一起消失，
+  // 搜关键词也无结果，看起来像「根本没扫到」（真实反馈：插件页找不到 r-d-center）。
+  if (!showAdopted.value && !searching.value) {
     list = list.filter((s) => !isAdopted(s) && !isDeployedToProject(s));
   }
-  const query = searchQuery.value.trim().toLowerCase();
   if (!query) return list;
   return list.filter((s) => {
     const meta = getPluginMeta(s);
@@ -220,16 +241,28 @@ const filteredSkills = computed(() => {
   });
 });
 
-// 默认视图被隐藏的项 = 排除口径命中（已认领 或 已部署项目），决定眼睛按钮是否出现
+// 默认视图被隐藏的项 = 排除口径命中（已认领 或 已部署项目），决定眼睛按钮/提示条是否出现
 const adoptedHiddenCount = computed(
   () => pluginSkills.value.filter((s) => isAdopted(s) || isDeployedToProject(s)).length
 );
 
-// 搜索时强制全展开，让命中项直接可见；清空后恢复记忆的折叠状态
-const searching = computed(() => searchQuery.value.trim().length > 0);
+// 被隐藏项所属的市场名，在提示条里点名，避免用户以为某个市场根本没被识别
+const hiddenGroupLabels = computed(() => {
+  const labels = new Set<string>();
+  for (const skill of pluginSkills.value) {
+    if (isAdopted(skill) || isDeployedToProject(skill)) {
+      const meta = getPluginMeta(skill);
+      labels.add(meta.marketplace || meta.pluginName);
+    }
+  }
+  const all = [...labels].filter(Boolean);
+  const shown = all.slice(0, 3).join("、");
+  return all.length > 3 ? `${shown}…` : shown;
+});
 
-// ── 折叠状态持久化（厂商级 + 插件组级各一套） ────────────────
-const COLLAPSED_STORAGE_KEY = "vibe-plugin-groups-collapsed";
+// ── 折叠状态持久化（厂商级 + 市场组级各一套）。组粒度由「市场/插件」改为「市场」，
+// key 含义变了 → 升级存储 key，避免旧折叠清单把新组全折叠。
+const COLLAPSED_STORAGE_KEY = "vibe-plugin-groups-collapsed-v2";
 const VENDOR_COLLAPSED_STORAGE_KEY = "vibe-plugin-vendors-collapsed";
 
 const expandedGroups = ref<Set<string>>(new Set());
@@ -523,7 +556,12 @@ async function handleUpdateMarketplace(marketplace: string) {
   updatingMarketplace.value = marketplace;
   try {
     const updatedIds = await skillsStore.updatePluginSkillsFromMarketplace(marketplace);
-    toast.show(t("plugins.marketplace_updated", { count: updatedIds.length, marketplace }), "success");
+    // 未命中任何行时不要报「成功更新 0 个」：否则看起来像点了没反应（徽章也不会变）
+    if (updatedIds.length === 0) {
+      toast.show(t("plugins.marketplace_nothing_updated", { marketplace }), "warning");
+    } else {
+      toast.show(t("plugins.marketplace_updated", { count: updatedIds.length, marketplace }), "success");
+    }
     // 清除已更新的 skill 的更新状态
     const newResults = { ...updateResults.value };
     for (const id of updatedIds) {
@@ -570,7 +608,7 @@ onMounted(() => {
         </span>
         <div class="ml-auto flex items-center gap-1">
           <button
-            v-if="adoptedHiddenCount > 0"
+            v-if="adoptedHiddenCount > 0 && !searching"
             class="action-toolbar-icon"
             :class="{ 'opacity-60': !showAdopted }"
             :title="showAdopted ? t('plugins.hide_adopted') : t('plugins.show_adopted')"
@@ -624,6 +662,31 @@ onMounted(() => {
       </div>
     </section>
 
+    <!-- 默认隐藏已认领项的说明条：没这行提示，已被全部认领的市场会「凭空消失」 -->
+    <section
+      v-if="!showAdopted && adoptedHiddenCount > 0 && !searching"
+      class="workspace-panel flex flex-wrap items-center gap-2 !px-3 !py-2 text-[11px]"
+      style="color: var(--c-text-secondary);"
+    >
+      <EyeOff :size="13" class="shrink-0" style="color: var(--c-text-secondary);" />
+      <span class="min-w-0 flex-1">
+        {{
+          t("plugins.hidden_adopted_hint", {
+            count: adoptedHiddenCount,
+            groups: hiddenGroupLabels,
+          })
+        }}
+      </span>
+      <button
+        type="button"
+        class="shrink-0 cursor-pointer rounded px-2 py-1 text-[11px] font-medium transition-colors hover:bg-[var(--c-surface-hover)]"
+        style="color: var(--c-primary);"
+        @click="toggleShowAdopted"
+      >
+        {{ t("plugins.show_adopted") }}
+      </button>
+    </section>
+
     <!-- Loading -->
     <div v-if="loading" class="space-y-3">
       <SkeletonCard v-for="i in 3" :key="i" />
@@ -634,11 +697,13 @@ onMounted(() => {
       <div class="manage-empty-icon">
         <Puzzle :size="28" style="color: var(--c-plugin, #8b5cf6);" />
       </div>
-      <h3>{{ t("plugins.empty") }}</h3>
+      <h3>
+        {{ !searching && adoptedHiddenCount > 0 ? t("plugins.empty_all_adopted") : t("plugins.empty") }}
+      </h3>
       <p>{{ t("plugins.view_hint") }}</p>
     </section>
 
-    <!-- 厂商 → 插件 → 技能 三级列表 -->
+    <!-- 厂商 → 市场 → 技能 三级列表 -->
     <template v-else>
       <section v-for="section in vendorSections" :key="section.key" class="plugin-vendor-section">
         <!-- 厂商级折叠头 -->
@@ -663,7 +728,7 @@ onMounted(() => {
             style="background: var(--c-plugin-light, rgba(139, 92, 246, 0.15)); color: var(--c-plugin, #8b5cf6);"
           >{{ section.total }}</span>
           <span class="text-[10px]" style="color: var(--c-text-secondary);">
-            {{ t("plugins.plugin_count", { count: section.groups.length }) }}
+            {{ t("plugins.marketplace_count", { count: section.groups.length }) }}
           </span>
         </div>
 
@@ -687,13 +752,13 @@ onMounted(() => {
               <span class="text-[12px] font-semibold" style="color: var(--c-text-strong);">
                 {{ group.label }}
               </span>
-              <!-- 市场名与插件名不同时补充展示，避免同名插件跨市场混淆 -->
+              <!-- 市场内含多个插件时补充插件数，具体插件在行内标注 -->
               <span
-                v-if="group.marketplace && group.marketplace !== group.label"
+                v-if="group.pluginNames.length > 1"
                 class="text-[10px]"
                 style="color: var(--c-text-secondary);"
               >
-                @{{ group.marketplace }}
+                {{ t("plugins.plugin_count", { count: group.pluginNames.length }) }}
               </span>
               <span
                 class="rounded-full px-1.5 text-[9px]"
@@ -712,6 +777,15 @@ onMounted(() => {
                   <Puzzle :size="14" class="shrink-0" style="color: var(--c-plugin, #8b5cf6);" />
                   <span class="text-sm font-medium truncate flex-1" style="color: var(--c-text-strong);">
                     {{ skill.name || skill.id }}
+                  </span>
+                  <!-- 按市场分组后行内标注所属插件（市场名与插件名一致时不重复展示） -->
+                  <span
+                    v-if="getPluginMeta(skill).pluginName !== group.label"
+                    class="shrink-0 rounded px-1.5 py-0.5 text-[10px] font-mono"
+                    style="background: var(--c-surface-hover, rgba(127,127,127,0.12)); color: var(--c-text-secondary);"
+                    :title="group.label"
+                  >
+                    {{ getPluginMeta(skill).pluginName }}
                   </span>
                   <!-- 版本徽章：来自插件缓存的版本目录 -->
                   <span
