@@ -250,7 +250,8 @@ pub fn probe_git_origin(path: &Path) -> Option<GitProbe> {
 /// 如 plugin-marketplace/r-d-center 下的 java-audit、vision、wps-docs），
 /// 不加限定时仓库别处的脏文件会让所有技能更新一起被拦（真实报错：
 /// 更新 java-thread-audit 失败，而它自己目录是干净的）。
-/// 真会被本次更新覆盖的冲突文件，`git pull --ff-only` 自己会拒绝，不会丢改动。
+/// 真会被本次更新覆盖的冲突文件，`git pull --ff-only --no-rebase`（merge 模式）
+/// 自己会拒绝，不会丢改动——子树限定的前提是 pull 必须走 merge，见 git_pull_ff_only。
 ///
 /// `path` 为仓库根时行为与全仓库检查一致。
 pub fn git_dirty_paths(path: &Path) -> Result<Vec<String>, VibeError> {
@@ -282,10 +283,15 @@ pub fn git_pull_ff_only(path: &Path) -> Result<(), VibeError> {
     // F9：网络操作必须有超时上限，否则一条挂网的 pull 卡死整个更新流程
     const PULL_TIMEOUT: Duration = Duration::from_secs(120);
 
+    // --no-rebase 必须显式传：源仓库若配置了 pull.rebase / branch.<name>.rebase，
+    // git 会丢弃 --ff-only 改跑 rebase，而 rebase 要求**整仓库干净**——monorepo 里
+    // 别处的脏文件（本技能子树干净、上方脏检查已放行）会让更新恒失败。真实报错：
+    // 更新 java-thread-audit 失败，`cannot pull with rebase: You have unstaged changes`。
+    // 强制 merge 后语义与 git_dirty_paths 的子树限定一致：只在本技能文件会被覆盖时拒绝。
     let mut child = Command::new("git")
         .arg("-C")
         .arg(path)
-        .args(["pull", "--ff-only"])
+        .args(["pull", "--ff-only", "--no-rebase"])
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .spawn()
@@ -649,6 +655,58 @@ mod tests {
         // 4) 仓库根上检查 → 全仓库口径不变
         fs::write(other.join("vision-mcp.ts"), "export const x = 3;\n").unwrap();
         assert_eq!(git_dirty_paths(&root).unwrap().len(), 3);
+
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn git_pull_ff_only_ignores_rebase_config() {
+        // 回归：源仓库配置 pull.rebase=true 时，git 会丢弃 --ff-only 改跑 rebase，
+        // 而 rebase 要求整仓库干净——monorepo 里别处的脏文件（本技能子树干净）
+        // 会让更新恒失败。真实报错：cannot pull with rebase: You have unstaged changes。
+        let root = temp_dir("pull_rebase");
+        let upstream = root.join("upstream");
+        let clone = root.join("clone");
+        let skill_subdir = "plugins/java-audit/skills/java-thread-audit";
+
+        fs::create_dir_all(&root).unwrap();
+        git_ok(&root, &["init", "-b", "main", "upstream"]);
+        git_ok(&upstream, &["config", "user.email", "t@example.com"]);
+        git_ok(&upstream, &["config", "user.name", "t"]);
+        fs::create_dir_all(upstream.join(skill_subdir)).unwrap();
+        fs::create_dir_all(upstream.join("plugins/vision/mcp")).unwrap();
+        fs::write(upstream.join(skill_subdir).join("SKILL.md"), "---\nname: a\n---\n").unwrap();
+        fs::write(upstream.join("plugins/vision/mcp/vision-mcp.ts"), "export const x = 1;\n").unwrap();
+        git_ok(&upstream, &["add", "."]);
+        git_ok(&upstream, &["commit", "-m", "initial"]);
+
+        git_ok(&root, &["clone", "upstream", "clone"]);
+        git_ok(&clone, &["config", "user.email", "t@example.com"]);
+        git_ok(&clone, &["config", "user.name", "t"]);
+
+        // 上游新增无关插件（本技能目录不变），本地落后一个提交
+        fs::create_dir_all(upstream.join("plugins/aws-i18n-tools")).unwrap();
+        fs::write(upstream.join("plugins/aws-i18n-tools/SKILL.md"), "---\nname: b\n---\n").unwrap();
+        git_ok(&upstream, &["add", "."]);
+        git_ok(&upstream, &["commit", "-m", "aws-i18n-tools"]);
+
+        // 本地：开启 rebase 配置 + 本技能子树之外的脏文件
+        git_ok(&clone, &["config", "pull.rebase", "true"]);
+        fs::write(clone.join("plugins/vision/mcp/vision-mcp.ts"), "export const x = 2;\n").unwrap();
+        assert!(git_dirty_paths(&clone.join(skill_subdir)).unwrap().is_empty());
+
+        git_pull_ff_only(&clone.join(skill_subdir)).unwrap();
+
+        assert!(clone.join("plugins/aws-i18n-tools/SKILL.md").exists());
+        assert_eq!(
+            run_git(&clone, ["rev-parse", "HEAD"]),
+            run_git(&upstream, ["rev-parse", "HEAD"])
+        );
+        // 脏文件保留原样，pull 不动工作区未提交修改
+        assert_eq!(
+            fs::read_to_string(clone.join("plugins/vision/mcp/vision-mcp.ts")).unwrap(),
+            "export const x = 2;\n"
+        );
 
         fs::remove_dir_all(root).unwrap();
     }

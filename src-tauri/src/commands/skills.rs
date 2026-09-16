@@ -611,7 +611,13 @@ fn check_git_source_update(
         });
     };
     let path = Path::new(source_path);
-    let current_commit = git_output(path, &["rev-parse", "HEAD"]);
+    // 按技能**子树** tree 哈希比对，不按仓库级 commit：monorepo 源仓库里别处的提交
+    // （wps-docs / aws-i18n-tools…）不该让本技能显示「有更新」——那些提交与本技能
+    // 内容无关，点更新只会把整仓库拉平。
+    let prefix = git_subtree_prefix(path);
+    let current_commit = prefix
+        .as_deref()
+        .and_then(|prefix| git_subtree_rev(path, "HEAD", prefix));
     let fetch_output = match run_git_fetch(path) {
         Ok(output) => output,
         Err(message) => {
@@ -629,7 +635,13 @@ fn check_git_source_update(
         Some(branch) => {
             let remote_ref = format!("origin/{}", branch);
             match git_output(path, &["rev-parse", &remote_ref]) {
-                Some(commit) => (Some(commit), None),
+                // 分支存在：再解析该分支下本技能子树的 tree
+                Some(_) => (
+                    prefix
+                        .as_deref()
+                        .and_then(|prefix| git_subtree_rev(path, &remote_ref, prefix)),
+                    None,
+                ),
                 None => (
                     None,
                     Some(format!("Remote branch {} is not available", remote_ref)),
@@ -755,6 +767,34 @@ fn git_output(path: &Path, args: &[&str]) -> Option<String> {
     if !output.status.success() { return None; }
     let value = String::from_utf8(output.stdout).ok()?.trim().to_string();
     (!value.is_empty()).then_some(value)
+}
+
+/// 技能目录相对其源仓库根的路径（末尾无 `/`）。技能就是仓库根时返回空串；
+/// 路径不是 git 仓库（命令失败）返回 None。
+fn git_subtree_prefix(path: &Path) -> Option<String> {
+    let output = Command::new("git")
+        .arg("-C")
+        .arg(path)
+        .args(["rev-parse", "--show-prefix"])
+        .output()
+        .ok()?;
+    if !output.status.success() {
+        return None;
+    }
+    let prefix = String::from_utf8(output.stdout).ok()?;
+    // 注意：仓库根的前缀就是空串，不能沿用 git_output 的「空输出即失败」语义
+    Some(prefix.trim().trim_end_matches('/').to_string())
+}
+
+/// 指定 revision 下本技能子树的 tree 对象哈希。子树内任一文件内容变化都会改变它；
+/// `HEAD:` 与 `{rev}:` 语法不带 `--verify` 时解析失败仍以 0 退出并回显参数，故必须带。
+fn git_subtree_rev(path: &Path, rev: &str, prefix: &str) -> Option<String> {
+    let spec = if prefix.is_empty() {
+        format!("{}^{{tree}}", rev)
+    } else {
+        format!("{}:{}", rev, prefix)
+    };
+    git_output(path, &["rev-parse", "--verify", &spec])
 }
 
 /// 从 npx/npm 命令中提取包名
@@ -3430,6 +3470,59 @@ mod tests {
         update_from_git_source(&destination, "mock-skill", &mut origin, false).unwrap();
         let updated_skill = fs::read_to_string(destination.join("SKILL.md")).unwrap();
         assert!(updated_skill.contains("description: updated"));
+
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn mock_git_update_ignores_commits_outside_the_skill_subtree() {
+        // 回归：monorepo 源仓库里别处的提交（真实现象：aws-i18n-tools / wps-docs 改完，
+        // java-thread-audit 就显示「有更新」，点更新只是把整仓库拉平）不应计为本技能更新。
+        let root = std::env::temp_dir().join(format!("qs-vibe-mg-mock-subtree-{}", Uuid::new_v4()));
+        let source = root.join("source");
+        let clone = root.join("clone");
+        let skill_subdir = "plugins/java-audit/skills/java-thread-audit";
+        let skill_file = source.join(skill_subdir).join("SKILL.md");
+
+        fs::create_dir_all(source.join(skill_subdir)).unwrap();
+        fs::create_dir_all(source.join("plugins/vision/mcp")).unwrap();
+        fs::write(&skill_file, "---\nname: mock-subtree\ndescription: initial\n---\n").unwrap();
+        fs::write(source.join("plugins/vision/mcp/vision-mcp.ts"), "export const x = 1;\n").unwrap();
+        git(&source, &["init", "-b", "main"]);
+        git(&source, &["config", "user.email", "mock@example.com"]);
+        git(&source, &["config", "user.name", "mock"]);
+        git(&source, &["add", "."]);
+        git(&source, &["commit", "-m", "initial"]);
+
+        let output = Command::new("git")
+            .args(["clone", "-q"])
+            .arg(&source)
+            .arg(&clone)
+            .output()
+            .unwrap();
+        assert!(output.status.success());
+
+        // 真实场景：origin.source_path 指向 monorepo 内的技能子目录（java-thread-audit 实测）
+        let origin = crate::utils::origin::build_install_origin(&clone.join(skill_subdir));
+        assert_eq!(origin.method, SOURCE_METHOD_GIT);
+        assert_eq!(origin.branch.as_deref(), Some("main"));
+
+        // 1) 上游只改了本技能子树之外的插件 → 不算本技能有更新
+        fs::write(source.join("plugins/vision/mcp/vision-mcp.ts"), "export const x = 2;\n").unwrap();
+        git(&source, &["commit", "-am", "unrelated"]);
+        let result = check_git_source_update("mock-subtree", &origin, datetime::chrono_now()).unwrap();
+        assert!(!result.available, "unrelated commit must not flag the skill");
+        assert_eq!(result.current_commit, result.remote_commit);
+        assert!(result.error.is_none());
+
+        // 2) 上游真改了本技能内容 → 正常报有更新
+        fs::write(&skill_file, "---\nname: mock-subtree\ndescription: updated\n---\n").unwrap();
+        git(&source, &["commit", "-am", "skill change"]);
+        let result = check_git_source_update("mock-subtree", &origin, datetime::chrono_now()).unwrap();
+        assert!(result.available);
+        assert!(result.current_commit.is_some());
+        assert!(result.remote_commit.is_some());
+        assert_ne!(result.current_commit, result.remote_commit);
 
         fs::remove_dir_all(root).unwrap();
     }
