@@ -137,17 +137,17 @@ const ACTION_LABEL_KEYS: Record<ProjectAction, string> = {
 };
 
 /** 状态 → 可用动作列表（副本，调用方改动不污染表） */
-export function actionsFor(state: ProjectState): ProjectAction[] {
+function actionsFor(state: ProjectState): ProjectAction[] {
   return [...(STATE_ACTIONS[state] ?? [])];
 }
 
 /** 状态标签的 i18n key（交给 t() 渲染） */
-export function stateLabelKey(state: ProjectState): string {
+function stateLabelKey(state: ProjectState): string {
   return STATE_LABEL_KEYS[state];
 }
 
 /** 状态 tooltip 的 i18n key */
-export function stateTooltipKey(state: ProjectState): string {
+function stateTooltipKey(state: ProjectState): string {
   return STATE_TOOLTIP_KEYS[state];
 }
 
@@ -164,7 +164,7 @@ export function actionLabelKey(action: ProjectAction): string {
  *    技能详情的状态行不渲染，避免每个候选子目录都冒出一行噪音）。
  * 「symlink 指向库外他处」不进 linked，按普通副本走哈希比对（match/drifted）。
  */
-export function projectStatusFor(
+function projectStatusFor(
   skill: Skill,
   target: ProjectTarget
 ): ProjectStatus | null {
@@ -222,23 +222,4 @@ export function getProjectStatuses(
     if (status) statuses.push(status);
   }
   return statuses;
-}
-
-/** 库里没有、但任一项目位置有来源（「仅项目」技能的粗筛，用于筛选面板/徽标） */
-export function isProjectOnly(skill: Skill): boolean {
-  if (librarySourceFor(skill)) return false;
-  return skill.sources.some((s) => s.source_kind === "project");
-}
-
-/**
- * skill 的项目来源列表；传 root（配置原样字符串）时只保留该 root 下的来源。
- * root 匹配双通道：from === `project:{root}` 或 path 位于 root 之下（root 可能含 ~，
- * 此时以 from 精确匹配为主、path 前缀匹配兜底）。
- */
-export function pathsOfProject(skill: Skill, root?: string): SkillSource[] {
-  const projectSources = skill.sources.filter((s) => s.source_kind === "project");
-  if (root === undefined) return projectSources;
-  return projectSources.filter(
-    (s) => s.from === `project:${root}` || isWithin(s.path, root)
-  );
 }

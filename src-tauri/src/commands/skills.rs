@@ -10,7 +10,7 @@ use uuid::Uuid;
 use crate::errors::VibeError;
 use crate::models::history::HistoryAction;
 use crate::models::skill::{
-    ConflictType, ProjectDeployment, Skill, SkillIssue, SkillSource, SkillUpdateCheck,
+    ProjectDeployment, Skill, SkillSource, SkillUpdateCheck,
 };
 use crate::models::sync::SyncTarget;
 use crate::parsers::skill_md::parse_skill_md_full;
@@ -532,6 +532,32 @@ fn merge_update_check(result: &SkillUpdateCheck) {
     };
     let tmp = vibe_dir.join(format!("{}.tmp", UPDATE_CHECKS_FILE));
     if fs::write(&tmp, &content).is_ok() {
+        let _ = fs::rename(&tmp, &path);
+    }
+}
+
+/// 清除某技能落盘的检测缓存（来源被重新绑定后旧结果已无意义，下次检测重跑）
+fn drop_update_check(skill_id: &str) {
+    let Ok(vibe_dir) = vibe_skills_dir() else {
+        return;
+    };
+    let path = vibe_dir.join(UPDATE_CHECKS_FILE);
+    let Ok(content) = fs::read_to_string(&path) else {
+        return;
+    };
+    let Ok(mut results) = serde_json::from_str::<Vec<SkillUpdateCheck>>(&content) else {
+        return;
+    };
+    let before = results.len();
+    results.retain(|item| item.skill_id != skill_id);
+    if results.len() == before {
+        return;
+    }
+    let Ok(next) = serde_json::to_string(&results) else {
+        return;
+    };
+    let tmp = vibe_dir.join(format!("{}.tmp", UPDATE_CHECKS_FILE));
+    if fs::write(&tmp, &next).is_ok() {
         let _ = fs::rename(&tmp, &path);
     }
 }
@@ -1307,57 +1333,6 @@ fn update_plugin_skills_from_marketplace_sync(marketplace: String) -> Result<Vec
 }
 
 #[tauri::command]
-pub async fn detect_issues() -> Result<Vec<SkillIssue>, VibeError> {
-    tauri::async_runtime::spawn_blocking(detect_issues_sync)
-        .await
-        .map_err(|error| VibeError::Path(format!("detect_issues task failed: {}", error)))?
-}
-
-fn detect_issues_sync() -> Result<Vec<SkillIssue>, VibeError> {
-    let skills = list_skills_sync()?;
-    let mut issues = Vec::new();
-
-    for skill in skills {
-        if skill.has_conflict {
-            let source_names: Vec<String> = skill
-                .sources
-                .iter()
-                .map(|s| {
-                    let agent_name = if s.from == "vibe-lib" {
-                        "Vibe Library"
-                    } else {
-                        &s.from
-                    };
-                    format!("{} ({})", s.name, agent_name)
-                })
-                .collect();
-            issues.push(SkillIssue {
-                skill_id: skill.id.clone(),
-                issue_type: ConflictType::SameNameDiffContent,
-                description: format!("同名 skill 有不同内容: {}", source_names.join(", ")),
-            });
-        }
-
-        if skill.has_dangling {
-            let broken_sources: Vec<String> = skill
-                .sources
-                .iter()
-                .filter(|s| s.is_symlink)
-                .filter_map(|s| s.symlink_target.as_ref())
-                .cloned()
-                .collect();
-            issues.push(SkillIssue {
-                skill_id: skill.id.clone(),
-                issue_type: ConflictType::DanglingLink,
-                description: format!("断链指向已删除路径: {}", broken_sources.join(", ")),
-            });
-        }
-    }
-
-    Ok(issues)
-}
-
-#[tauri::command]
 pub async fn preview_skill(skill_id: String) -> Result<String, VibeError> {
     tauri::async_runtime::spawn_blocking(move || preview_skill_sync(skill_id))
         .await
@@ -1521,19 +1496,19 @@ fn find_skill_md_recursive(
     })
 }
 
-/// 冗余清理：前端零调用（InstallDialog 全模式走 install_skill_from_source），
-/// 保留实现供潜在 CLI/测试复用，不再注册进 invoke_handler
-#[allow(dead_code)]
-#[tauri::command]
-pub async fn install_skill(source_path: String, reference: bool) -> Result<Skill, VibeError> {
-    tauri::async_runtime::spawn_blocking(move || install_skill_sync(source_path, reference))
-        .await
-        .map_err(|error| VibeError::Path(format!("install_skill task failed: {}", error)))?
-}
-
-#[allow(dead_code)]
-fn install_skill_sync(source_path: String, reference: bool) -> Result<Skill, VibeError> {
-    install_skill_from_path(Path::new(&source_path), reference, None)
+/// 安装/绑定选项（贯穿安装链）。默认值 = 现状行为：装库、复制、不覆盖、不限定技能名。
+#[derive(Debug, Clone, Copy, Default)]
+struct InstallOptions<'a> {
+    /// true = 以 symlink 引用来源（库条目是链接，溯源写 sidecar）
+    reference: bool,
+    /// v0.4 动作7：Some = 直装到项目（恒复制、不写溯源）
+    project_target: Option<&'a crate::models::sync::LinkTarget>,
+    /// 库内同名条目已存在：快照旧内容 → 原地替换 → 写新溯源（「补标来源」的覆盖分支）。
+    /// false 时维持 SkillAlreadyExists 报错（零回归）。
+    overwrite: bool,
+    /// 期望落位的技能名。绑定入口传库条目的 id：来源解析出的名字不一致就拒绝，
+    /// 避免「想绑定 A 却新建了 B」。同时充当 skills CLI 命令缺 --skill 时的目标技能名。
+    expected_skill_id: Option<&'a str>,
 }
 
 #[tauri::command]
@@ -1542,9 +1517,18 @@ pub async fn install_skill_from_source(
     source_value: String,
     reference: bool,
     target: Option<SyncTarget>,
+    overwrite: Option<bool>,
+    expected_skill_id: Option<String>,
 ) -> Result<Skill, VibeError> {
     tauri::async_runtime::spawn_blocking(move || {
-        install_skill_from_source_sync(source_mode, source_value, reference, target)
+        install_skill_from_source_sync(
+            source_mode,
+            source_value,
+            reference,
+            target,
+            overwrite,
+            expected_skill_id,
+        )
     })
     .await
     .map_err(|error| VibeError::Path(format!("install_skill_from_source task failed: {}", error)))?
@@ -1555,6 +1539,8 @@ fn install_skill_from_source_sync(
     source_value: String,
     reference: bool,
     target: Option<SyncTarget>,
+    overwrite: Option<bool>,
+    expected_skill_id: Option<String>,
 ) -> Result<Skill, VibeError> {
     // v0.4 动作7：None=装库（现状）；Some(Project)=直装到项目（评审 P1-6）。
     // 项目安装恒为复制（git 友好，reference 链接进项目违反 D1）——Agent 目标不支持。
@@ -1571,18 +1557,27 @@ fn install_skill_from_source_sync(
         None => None,
     };
     let reference = if project_target.is_some() { false } else { reference };
+    let overwrite = overwrite.unwrap_or(false);
+    if overwrite && project_target.is_some() {
+        // 项目副本的幂等/覆盖语义由分发与「更新副本」承担，安装通道不越权改
+        return Err(VibeError::Path(
+            "覆盖安装只用于中心库条目；项目副本请用「分发到项目 / 更新项目副本」".to_string(),
+        ));
+    }
+    let opts = InstallOptions {
+        reference,
+        project_target: project_target.as_ref(),
+        overwrite,
+        expected_skill_id: expected_skill_id.as_deref(),
+    };
 
     let mode = source_mode.trim().to_ascii_lowercase();
     match mode.as_str() {
         "folder" | "local-folder" | "local_folder" => {
-            install_skill_from_path(Path::new(&source_value), reference, project_target.as_ref())
+            install_skill_from_path(Path::new(&source_value), &opts)
         }
-        "git" | "git-url" | "git_url" => {
-            install_skill_from_git_url(&source_value, reference, project_target.as_ref())
-        }
-        "command" => {
-            install_skill_from_command(&source_value, reference, project_target.as_ref())
-        }
+        "git" | "git-url" | "git_url" => install_skill_from_git_url(&source_value, &opts),
+        "command" => install_skill_from_command(&source_value, &opts),
         _ => Err(VibeError::Path(format!(
             "Unsupported install source mode: {}",
             source_mode
@@ -1590,11 +1585,7 @@ fn install_skill_from_source_sync(
     }
 }
 
-fn install_skill_from_path(
-    source: &Path,
-    reference: bool,
-    project_target: Option<&crate::models::sync::LinkTarget>,
-) -> Result<Skill, VibeError> {
+fn install_skill_from_path(source: &Path, opts: &InstallOptions) -> Result<Skill, VibeError> {
     if !source.exists() {
         return Err(VibeError::InvalidSkillMd {
             reason: format!("Source path does not exist: {}", source.display()),
@@ -1602,17 +1593,22 @@ fn install_skill_from_path(
     }
 
     let install_root = locate_skill_root(source)?;
-    let origin = probe_git_origin(source)
-        .map(|probe| build_git_origin(source, &probe))
-        .unwrap_or_else(|| build_install_origin(source));
-    install_skill_from_materialized_source(&install_root, reference, origin, project_target)
+    // 溯源里的 source_path 必须是**真正被装进那个子目录**（install_root），不是用户选的根：
+    // 写根目录会让后续更新把整个仓库（README/docs/…）复制进库条目（实机：diagram-design
+    // 库内 11 项 = 仓库根清单），且子树哈希退化成整仓库比对。probe 仍从 source 取（同一仓库）。
+    let origin = probe_git_origin(&install_root)
+        .or_else(|| probe_git_origin(source))
+        .map(|probe| build_git_origin(&install_root, &probe))
+        .unwrap_or_else(|| build_install_origin(&install_root));
+    install_skill_from_materialized_source(&install_root, opts, origin)
 }
 
-fn install_skill_from_git_url(
-    git_url: &str,
-    reference: bool,
-    project_target: Option<&crate::models::sync::LinkTarget>,
-) -> Result<Skill, VibeError> {
+fn install_skill_from_git_url(git_url: &str, opts: &InstallOptions) -> Result<Skill, VibeError> {
+    // 绑定入口知道目标技能名：多技能仓库（monorepo）必须按名定位子目录，
+    // 否则 locate_skill_root 取「第一个找到的 SKILL.md」，会把无关技能绑进来。
+    if let Some(name) = opts.expected_skill_id {
+        return install_skill_from_git_url_with_skill(git_url, Some(name), opts);
+    }
     let source_root = managed_install_source_dir("git")?;
     let result = (|| {
         if let Some(parent) = source_root.parent() {
@@ -1627,13 +1623,14 @@ fn install_skill_from_git_url(
                 source_root.display()
             ))
         })?;
-        let origin = build_git_origin(&source_root, &probe);
-        install_skill_from_materialized_source(&install_root, reference, origin, project_target)
+        // source_path 落技能子目录（不是仓库根）：见 install_skill_from_path 同名注释
+        let origin = build_git_origin(&install_root, &probe);
+        install_skill_from_materialized_source(&install_root, opts, origin)
     })();
 
     // 审查 P2-8：项目直装成功后 managed clone 无人引用（库路径才靠 origin 维系），
     // 一并清理避免重复安装累积孤儿目录
-    if result.is_err() || project_target.is_some() {
+    if result.is_err() || opts.project_target.is_some() {
         let _ = remove_path(&source_root);
     }
 
@@ -1645,8 +1642,7 @@ fn install_skill_from_git_url(
 fn install_skill_from_git_url_with_skill(
     git_url: &str,
     skill_name: Option<&str>,
-    reference: bool,
-    project_target: Option<&crate::models::sync::LinkTarget>,
+    opts: &InstallOptions,
 ) -> Result<Skill, VibeError> {
     let source_root = managed_install_source_dir("git")?;
     let result = (|| {
@@ -1670,13 +1666,14 @@ fn install_skill_from_git_url_with_skill(
                 source_root.display()
             ))
         })?;
-        let origin = build_git_origin(&source_root, &probe);
-        install_skill_from_materialized_source(&install_root, reference, origin, project_target)
+        // source_path 落技能子目录（多技能仓库拉平只覆盖该子树）
+        let origin = build_git_origin(&install_root, &probe);
+        install_skill_from_materialized_source(&install_root, opts, origin)
     })();
 
     // 审查 P2-8：项目直装成功后 managed clone 无人引用（库路径才靠 origin 维系），
     // 一并清理避免重复安装累积孤儿目录
-    if result.is_err() || project_target.is_some() {
+    if result.is_err() || opts.project_target.is_some() {
         let _ = remove_path(&source_root);
     }
 
@@ -1691,6 +1688,17 @@ fn skill_md_name_matches(skill_md_path: &Path, skill_name: &str) -> bool {
     parse_skill_md_full(skill_md_path)
         .map(|(parsed_name, _, _, _, _, _)| parsed_name == skill_name)
         .unwrap_or(false)
+}
+
+/// 目录名也计匹配：手工放进库里的技能常见「文件夹名才是用户认的名字、
+/// frontmatter name 有出入」。绑定入口传的是库条目 id（文件夹名），
+/// 只认 frontmatter 会让“仓库里明明有这个 skill”报“找不到”。
+fn skill_dir_matches(skill_dir: &Path, skill_name: &str) -> bool {
+    skill_dir
+        .file_name()
+        .map(|n| n == skill_name)
+        .unwrap_or(false)
+        || skill_md_name_matches(&skill_dir.join("SKILL.md"), skill_name)
 }
 
 fn find_skill_by_name(repo_root: &Path, skill_name: &str) -> Result<std::path::PathBuf, VibeError> {
@@ -1711,9 +1719,7 @@ fn find_skill_by_name(repo_root: &Path, skill_name: &str) -> Result<std::path::P
                 if !path.is_dir() {
                     continue;
                 }
-                if path.join("SKILL.md").exists()
-                    && skill_md_name_matches(&path.join("SKILL.md"), skill_name)
-                {
+                if path.join("SKILL.md").exists() && skill_dir_matches(&path, skill_name) {
                     return Ok(path);
                 }
                 stack.push((path, depth + 1));
@@ -1730,20 +1736,16 @@ fn find_skill_by_name(repo_root: &Path, skill_name: &str) -> Result<std::path::P
     })
 }
 
-fn install_skill_from_command(
-    command: &str,
-    reference: bool,
-    project_target: Option<&crate::models::sync::LinkTarget>,
-) -> Result<Skill, VibeError> {
-    // 如果是 `skills add <git-url> --skill <name>` 模式，走原生 git clone 流程，
-    // 避免依赖 skills CLI 的交互式环境，并支持多 skill 仓库中选择特定 skill
+fn install_skill_from_command(command: &str, opts: &InstallOptions) -> Result<Skill, VibeError> {
+    // skills CLI 命令（`npx skills add <url> [--skill x]`）的真实上游是那个 git 仓库，
+    // 不是 npm 上的 CLI 包：记成 npx 会让检测拿 CLI 自己的版本当基线（恒误报或永不报）。
+    // 因此能确定技能名（有 --skill，或绑定入口给了 expected_skill_id）就走原生 git 溯源，
+    // 顺带摆脱对 CLI 交互环境的依赖。
     if let Some((git_url, skill_name)) = extract_git_url_and_skill_from_skills_cli(command) {
-        return install_skill_from_git_url_with_skill(
-            &git_url,
-            skill_name.as_deref(),
-            reference,
-            project_target,
-        );
+        if let Some(name) = skill_name.or_else(|| opts.expected_skill_id.map(str::to_string)) {
+            return install_skill_from_git_url_with_skill(&git_url, Some(&name), opts);
+        }
+        // 无 --skill 且非绑定入口：交给 CLI 自己交互选择（可能一次装多个）
     }
 
     // 其他命令：在项目根目录运行，自动注入 -y 跳过交互确认
@@ -1754,8 +1756,81 @@ fn install_skill_from_command(
 
     // 在项目根目录的已知技能目录中搜索安装结果
     let install_root = find_installed_skill_root(&cwd, &command)?;
-    let origin = build_command_origin(&install_root, &command);
-    install_skill_from_materialized_source(&install_root, reference, origin, project_target)
+    let mut origin = build_command_origin(&install_root, &command);
+    seed_npm_version_baseline(&mut origin);
+    install_skill_from_materialized_source(&install_root, opts, origin)
+}
+
+/// npm/npx 来源的版本基线候选包名。
+/// `skills` CLI 的包版本与技能内容无关（跟的是 CLI 自身），不能当基线；
+/// 其余命令提取到包名才有意义（`npm view <pkg> version` 与 origin.version 比对）。
+fn npm_baseline_package(command: &str) -> Option<String> {
+    let package = extract_package_name_from_command(command)?;
+    if is_skills_cli_token(&package) {
+        return None;
+    }
+    Some(package)
+}
+
+/// 为 npm/npx 来源播一次版本基线：不写 version 的话 check_npm_package_update
+/// 因 `current_version` 为空恒 available=false——「标了 npx 却永远测不出更新」。
+/// 基线取绑定时刻的 npm 最新版，语义即「刚同步过」；取不到（离线/包名有误）
+/// 只留包名，不编造版本。
+fn seed_npm_version_baseline(origin: &mut crate::models::origin::SkillOrigin) {
+    if !matches!(
+        normalize_source_method(&origin.method).as_str(),
+        SOURCE_METHOD_NPM | SOURCE_METHOD_NPX
+    ) {
+        return;
+    }
+    if origin
+        .version
+        .as_deref()
+        .is_some_and(|v| !v.trim().is_empty())
+    {
+        return;
+    }
+    let Some(command) = origin.command.as_deref() else {
+        return;
+    };
+    let Some(package) = origin
+        .package_name
+        .clone()
+        .or_else(|| npm_baseline_package(command))
+    else {
+        return;
+    };
+    origin.package_name = Some(package.clone());
+    if let Some(latest) = npm_view_latest_version(&package) {
+        origin.version = Some(latest);
+    }
+}
+
+/// `npm view <package> version`；失败/超时返回 None（best-effort，不阻塞安装）
+fn npm_view_latest_version(package: &str) -> Option<String> {
+    const TIMEOUT: Duration = Duration::from_secs(30);
+    let output = run_with_timeout(
+        {
+            let mut c = Command::new("npm");
+            c.args(["view", package, "version"])
+                .env("CI", "1")
+                .env("NPM_CONFIG_YES", "true")
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped());
+            c
+        },
+        TIMEOUT,
+    )
+    .ok()?;
+    if !output.status.success() {
+        return None;
+    }
+    let version = String::from_utf8_lossy(&output.stdout).trim().to_string();
+    if version.is_empty() {
+        None
+    } else {
+        Some(version)
+    }
 }
 
 /// 判断 token 是否为 skills CLI 包名（`skills` 或 `skills@latest` / `skills@1.0` 等）
@@ -1767,7 +1842,8 @@ fn is_skills_cli_token(s: &str) -> bool {
 /// 支持: "npx skills add https://github.com/owner/repo --skill x"
 ///        "skills add owner/repo --skill x"
 ///        "skills add https://github.com/owner/repo.git"
-/// 只有包含 --skill 参数时才返回 Some，否则返回 None（让命令作为普通命令运行）
+/// 返回 Some 只表示「这是 skills CLI 的 add 命令」；skill 为 None 时由调用方
+/// 决定是用预期技能名补齐还是交给 CLI 自己交互选择。
 fn extract_git_url_and_skill_from_skills_cli(command: &str) -> Option<(String, Option<String>)> {
     let parts: Vec<&str> = command.split_whitespace().collect();
     // 跳过 npx/npm 前缀，找到 "skills" + "add"
@@ -1797,12 +1873,15 @@ fn extract_git_url_and_skill_from_skills_cli(command: &str) -> Option<(String, O
     };
 
     // 查找 --skill 参数
-    let skill_name = parts.iter().skip(add_pos + 2).position(|&p| p == "--skill" || p == "-s")
+    let skill_name = parts
+        .iter()
+        .skip(add_pos + 2)
+        .position(|&p| p == "--skill" || p == "-s")
         .and_then(|idx| parts.get(add_pos + 2 + idx + 1))
         .map(|s| s.to_string());
 
-    // 只有指定了 --skill 才拦截，否则让命令作为普通命令运行（支持交互式选择）
-    skill_name.map(|name| (url, Some(name)))
+    // 缺 --skill 不再直接放弃拦截：绑定入口知道目标技能名，可以补齐后走 git 源
+    Some((url, skill_name))
 }
 
 /// 为 skills CLI 自动注入 -y 标志，避免非交互环境下卡在确认提示
@@ -1922,10 +2001,11 @@ fn find_installed_skill_root(project_root: &Path, command: &str) -> Result<std::
 
 fn install_skill_from_materialized_source(
     install_root: &Path,
-    reference: bool,
+    opts: &InstallOptions,
     origin: crate::models::origin::SkillOrigin,
-    project_target: Option<&crate::models::sync::LinkTarget>,
 ) -> Result<Skill, VibeError> {
+    let reference = opts.reference;
+    let project_target = opts.project_target;
     let skill_md = install_root.join("SKILL.md");
     if !skill_md.exists() {
         return Err(VibeError::InvalidSkillMd {
@@ -1942,6 +2022,17 @@ fn install_skill_from_materialized_source(
     // SEC：frontmatter 的 name 来自不可信来源（任意仓库/文件夹），
     // 必须按纯目录名校验，否则 join 可写出 vibe 库之外（目录穿越）
     crate::utils::path::validate_skill_id(&name)?;
+
+    // 绑定入口防错：用户要点的是「给 A 标来源」，来源 frontmatter 名字却是 B
+    // → 不能静新建一个 B，否则 A 照旧无溯源、库里多一个同名不同体技能
+    if let Some(expected) = opts.expected_skill_id {
+        if expected != name.as_str() {
+            return Err(VibeError::Path(format!(
+                "来源解析出的技能名为「{}」，与要绑定的「{}」不一致，已中止",
+                name, expected
+            )));
+        }
+    }
 
     if let Some(lt) = project_target {
         // v0.4 动作7：直装到项目——恒为复制、不写 origin 进项目（D3）、
@@ -2018,23 +2109,82 @@ fn install_skill_from_materialized_source(
     let vibe_dir = vibe_skills_dir()?;
     let dest = vibe_dir.join(&name);
 
-    // 双保险：即便未来校验遗漏，最终落盘前仍确认目标在库内
-    if !vibe_fs::is_path_within(&dest, &vibe_dir) {
+    // 双保险：即便未来校验遗漏，最终落盘前仍确认目标在库内。
+    // 用 allow_final_link 口径：dest 本身已是链接（引用安装/手工链接）时
+    // canonicalize 会穿透到库外，把「同名已存在」误报成「越出边界」，
+    // 也让引用安装的改链绑定无法进行（纯名段已由 validate_skill_id 保证）。
+    if !vibe_fs::is_path_within_allow_final_link(&dest, &vibe_dir) {
         return Err(VibeError::Path(format!(
             "拒绝安装：解析出的 skill 名称越出技能库边界：{}",
             name
         )));
     }
 
-    if dest.exists() {
+    let existing = dest.exists() || vibe_fs::is_link(&dest);
+    if existing && !opts.overwrite {
         return Err(VibeError::SkillAlreadyExists { skill_id: name });
     }
+    let dest_is_link = existing && vibe_fs::is_link(&dest);
+    // 覆盖一个链接条目 = 往链接指向的仓库里写文件（那是别人的源树）。
+    // 只允许「引用装引用」的改链：摘旧链再建，不动目标内容。
+    if dest_is_link && !reference {
+        let target_hint = vibe_fs::read_link_target(&dest)
+            .map(|t| t.to_string_lossy().to_string())
+            .unwrap_or_default();
+        return Err(VibeError::Path(format!(
+            "中心库条目「{}」已是指向 {} 的链接，覆盖会写入该仓库；请先「摘链保留本地副本」或改用引用安装",
+            name, target_hint
+        )));
+    }
+    // 来源就是库条目自身（手工把库目录当folder选了）：清空等于自清，拒绝
+    if existing
+        && !dest_is_link
+        && vibe_fs::normalize_path(install_root) == vibe_fs::normalize_path(&dest)
+    {
+        return Err(VibeError::Path(format!(
+            "来源目录就是中心库条目自身，无需覆盖：{}",
+            dest.display()
+        )));
+    }
+    // 来源就在被覆盖条目内部（如误选库条目的子目录）：下面的原地清空会先把
+    // 来源本身删掉，随后复制出空目录。等值情形已被上一守卫拦截。
+    if existing
+        && !dest_is_link
+        && vibe_fs::is_path_within(install_root, &dest)
+    {
+        return Err(VibeError::Path(format!(
+            "来源目录位于库条目「{}」内部，不能作为它的覆盖来源：{}",
+            name,
+            install_root.display()
+        )));
+    }
+    // 复制式条目转引用安装：需要把真实目录从该路径上腾走。不在本入口里做
+    // （不做「先删后建」窗口，也不悄悄改用户的安装形态），给出明确下一步。
+    if existing && reference && !dest_is_link {
+        return Err(VibeError::Path(format!(
+            "中心库条目「{}」是真实副本，引用安装需要占用该路径；请改用复制式覆盖，或先删除库条目再重装",
+            name
+        )));
+    }
+    // H5 同源语义：覆盖前快照旧内容，历史里的 Update 条目可撤销回绑定前
+    let snapshot = if existing && !dest_is_link {
+        Some(snapshot_pre_update(&vibe_dir, &dest, &name)?)
+    } else {
+        None
+    };
 
     if reference {
+        if dest_is_link {
+            vibe_fs::remove_symlink(&dest)?;
+        }
         let report = vibe_fs::create_symlink_with_report(install_root, &dest)?;
         if let Some(warning) = report.warning {
             warn!("Reference install fallback: {}", warning);
         }
+    } else if existing {
+        // 原地清空再复制：路径与 inode 不变，各 agent 指向库的链接不会悬空
+        vibe_fs::clear_skill_dir_contents(&dest)?;
+        copy_skill_dir_all(install_root, &dest)?;
     } else {
         copy_skill_dir_all(install_root, &dest)?;
     }
@@ -2048,8 +2198,24 @@ fn install_skill_from_materialized_source(
     let trust_level = trust_level_for(Some(&origin));
     let update_status = update_status_for(Some(&origin), Some(&dest));
 
-    if let Err(e) = record_action(HistoryAction::Install, &name, None, None) {
-        warn!("Failed to record Install action: {}", e);
+    let history_result = match &snapshot {
+        // 补标/覆盖：记 Update（撤销会恢复绑定前快照），mode=bind 供历史页识别
+        Some(snapshot) => record_action_with_source(
+            HistoryAction::Update,
+            &name,
+            None,
+            None,
+            Some("bind"),
+            Some(&snapshot.to_string_lossy()),
+        ),
+        None => record_action(HistoryAction::Install, &name, None, None),
+    };
+    if let Err(e) = history_result {
+        warn!("Failed to record install action: {}", e);
+    }
+    if snapshot.is_some() {
+        // 来源换了，旧检测缓存（常是 unknown/错误）不能再拿来驱动徽章展示
+        drop_update_check(&name);
     }
 
     let modified_at = get_modified_at(&dest);
@@ -2070,7 +2236,7 @@ fn install_skill_from_materialized_source(
             path: dest.to_string_lossy().to_string(),
             name,
             description: String::new(),
-            is_symlink: false,
+            is_symlink: reference,
             symlink_target: None,
             content_hash: hash,
             modified_at: modified_at.clone(),
@@ -3454,10 +3620,8 @@ mod tests {
             source_path: Some(clone.to_string_lossy().to_string()),
             command: None,
             update_command: Some("git pull --ff-only".to_string()),
-            refresh_command: Some("git pull --ff-only".to_string()),
             package_name: None,
             version: None,
-            sync_mode: Some("copy".to_string()),
             last_checked_at: None,
         };
 
@@ -3574,10 +3738,8 @@ mod tests {
             source_path: Some(source.to_string_lossy().to_string()),
             command: None,
             update_command: Some("git pull --ff-only".to_string()),
-            refresh_command: Some("git pull --ff-only".to_string()),
             package_name: None,
             version: None,
-            sync_mode: Some("reference".to_string()),
             last_checked_at: None,
         };
 
@@ -3655,10 +3817,8 @@ mod tests {
             source_path: Some(skill_src.to_string_lossy().to_string()),
             command: None,
             update_command: Some("git pull --ff-only".to_string()),
-            refresh_command: Some("git pull --ff-only".to_string()),
             package_name: None,
             version: None,
-            sync_mode: Some("copy".to_string()),
             last_checked_at: None,
         };
 
@@ -3739,10 +3899,8 @@ mod tests {
             source_path: Some(source.join(skill_rel).to_string_lossy().to_string()),
             command: None,
             update_command: Some("git pull --ff-only".to_string()),
-            refresh_command: Some("git pull --ff-only".to_string()),
             package_name: None,
             version: None,
-            sync_mode: Some("reference".to_string()),
             last_checked_at: None,
         };
         write_skill_origin_sidecar(&library_link, &origin).unwrap();
@@ -3794,9 +3952,12 @@ mod tests {
         assert_eq!(url, "https://github.com/mattpocock/skills.git");
         assert_eq!(skill.as_deref(), Some("my-skill"));
 
-        // without --skill flag → returns None (don't intercept, let command run)
+        // 无 --skill：仍识别为 skills CLI 命令（URL 可用），技能名交调用方补齐
         let result = extract_git_url_and_skill_from_skills_cli("npx skills@latest add mattpocock/skills");
-        assert!(result.is_none());
+        assert_eq!(
+            result,
+            Some(("https://github.com/mattpocock/skills.git".to_string(), None))
+        );
 
         // plain "skills" with --skill
         let result = extract_git_url_and_skill_from_skills_cli("npx skills add owner/repo --skill test");
@@ -4196,7 +4357,14 @@ mod project_scope_tests {
         make_skill(&source, "gamma-skill", "v1");
         let target = resolve_project_target(&root_raw, ".claude/skills").unwrap();
 
-        let skill = install_skill_from_path(&source, false, Some(&target)).expect("install");
+        let skill = install_skill_from_path(
+            &source,
+            &InstallOptions {
+                project_target: Some(&target),
+                ..Default::default()
+            },
+        )
+        .expect("install");
         let dest = project.join(".claude/skills/gamma-skill");
         assert!(dest.join("SKILL.md").exists());
         assert_eq!(skill.sources[0].source_kind, "project");
@@ -4204,7 +4372,14 @@ mod project_scope_tests {
         assert!(!dest.join(".vibe-origin.json").exists());
         assert!(!sandbox.vibe_skill("gamma-skill").exists());
         // 同名已存在 → 报错（幂等/冲突交给显式动作）
-        let err = install_skill_from_path(&source, false, Some(&target)).unwrap_err();
+        let err = install_skill_from_path(
+            &source,
+            &InstallOptions {
+                project_target: Some(&target),
+                ..Default::default()
+            },
+        )
+        .unwrap_err();
         assert!(matches!(err, VibeError::SkillAlreadyExists { .. }), "{:?}", err);
         // agent 目标经安装通道 → 拒绝
         let agent_target = SyncTarget::Agent { agent_id: "claude-code".into() };
@@ -4414,3 +4589,410 @@ mod project_scope_tests {
 
 }
 
+
+#[cfg(test)]
+mod bind_source_tests {
+    //! 「给库内既有技能补标来源」（install + overwrite）与 npm/npx 基线口径。
+    use super::*;
+    use crate::utils::history::{load_history, perform_undo};
+    use crate::utils::test_env::{make_skill, Sandbox};
+    use std::path::PathBuf;
+
+    fn unique_tmp(label: &str) -> PathBuf {
+        let stamp = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+            std::env::temp_dir().join(format!(
+            "qs-vibe-bind-{}-{}-{}",
+            label,
+            std::process::id(),
+            stamp
+        ))
+    }
+
+    fn body_of(skill_dir: &Path) -> String {
+        fs::read_to_string(skill_dir.join("SKILL.md")).unwrap_or_default()
+    }
+
+    fn bind_folder(source: &Path, overwrite: bool, expected: Option<&str>) -> Result<Skill, VibeError> {
+        install_skill_from_source_sync(
+            "folder".to_string(),
+            source.to_string_lossy().to_string(),
+            false,
+            None,
+            Some(overwrite),
+            expected.map(str::to_string),
+        )
+    }
+
+    #[test]
+    fn overwrite_bind_replaces_content_writes_origin_and_is_undoable() {
+        let sandbox = Sandbox::new(&[]);
+        let lib_entry = sandbox.vibe_skill("bind-me");
+        fs::create_dir_all(&lib_entry).unwrap();
+        fs::write(
+            lib_entry.join("SKILL.md"),
+            "---\nname: bind-me\ndescription: manual\n---\n",
+        )
+        .unwrap();
+
+        // 绑定前：无溯源 → 检测口径是 unknown（静默不报错，正是补标要消除的状态）
+        let before = check_skill_update_inner("bind-me").unwrap();
+        assert_eq!(before.method, "unknown");
+        assert!(!before.available);
+
+        // 旧检测缓存里留一条陈旧结果，绑定后应被清掉（否则徽章还拿着旧状态）
+        merge_update_check(&SkillUpdateCheck {
+            skill_id: "bind-me".to_string(),
+            method: "unknown".to_string(),
+            available: false,
+            current_commit: None,
+            remote_commit: None,
+            checked_at: "2020-01-01T00:00:00Z".to_string(),
+            error: Some("stale".to_string()),
+        });
+        assert!(sandbox
+            .vibe_dir
+            .join(UPDATE_CHECKS_FILE)
+            .to_string_lossy()
+            .contains(UPDATE_CHECKS_FILE));
+
+        let source = unique_tmp("src");
+        make_skill(&source, "bind-me", "upstream");
+
+        // 不覆盖 → 保持现状报错（零回归）
+        let err = bind_folder(&source, false, Some("bind-me")).unwrap_err();
+        assert!(matches!(err, VibeError::SkillAlreadyExists { .. }), "{:?}", err);
+
+        // 覆盖绑定
+        let skill = bind_folder(&source, true, Some("bind-me")).expect("bind");
+        assert!(skill.sources[0].origin.is_some());
+        assert_eq!(skill.sources[0].update_status, "best_effort");
+        assert!(body_of(&lib_entry).contains("upstream"));
+        assert!(lib_entry.join(".vibe-origin.json").is_file());
+        // 库条目自身仍不是链接（引用/链接语义未被覆盖分支改写）
+        assert!(!vibe_fs::is_link(&lib_entry));
+        // 检测口径换档：不再是大面积的 unknown
+        let after = check_skill_update_inner("bind-me").unwrap();
+        assert_eq!(after.method, "local-folder");
+        assert!(after.error.is_none());
+        // 陈旧检测缓存被清除
+        let checks: Vec<SkillUpdateCheck> = serde_json::from_str(
+            &fs::read_to_string(sandbox.vibe_dir.join(UPDATE_CHECKS_FILE)).unwrap(),
+        )
+        .unwrap();
+        assert!(checks.iter().all(|c| c.skill_id != "bind-me"));
+
+        // 历史：Update + mode=bind + 指向绑定前快照；undo 回到绑定前
+        let entry = load_history()
+            .unwrap()
+            .entries
+            .into_iter()
+            .find(|e| e.skill_id == "bind-me" && e.action == HistoryAction::Update)
+            .expect("bind history entry");
+        assert_eq!(entry.mode.as_deref(), Some("bind"));
+        let snapshot = PathBuf::from(entry.source_path.as_ref().expect("snapshot path"));
+        assert!(snapshot.join("SKILL.md").is_file());
+        perform_undo(&entry).expect("undo bind");
+        assert!(body_of(&lib_entry).contains("manual"));
+        assert!(
+            !lib_entry.join(".vibe-origin.json").exists(),
+            "undo 后应回到无溯源状态"
+        );
+        let _ = fs::remove_dir_all(&source);
+    }
+
+    #[test]
+    fn overwrite_bind_refuses_name_mismatch_without_touching_library() {
+        let sandbox = Sandbox::new(&[]);
+        let lib_entry = sandbox.vibe_skill("bind-me");
+        fs::create_dir_all(&lib_entry).unwrap();
+        fs::write(
+            lib_entry.join("SKILL.md"),
+            "---\nname: bind-me\ndescription: manual\n---\n",
+        )
+        .unwrap();
+
+        let source = unique_tmp("src");
+        make_skill(&source, "totally-other", "upstream");
+        let err = bind_folder(&source, true, Some("bind-me")).unwrap_err();
+        assert!(
+            matches!(&err, VibeError::Path(msg) if msg.contains("不一致")),
+            "{:?}",
+            err
+        );
+        // 既不覆盖目标，也不新建同名不同体技能
+        assert!(body_of(&lib_entry).contains("manual"));
+        assert!(!lib_entry.join(".vibe-origin.json").exists());
+        assert!(!sandbox.vibe_skill("totally-other").exists());
+        let _ = fs::remove_dir_all(&source);
+    }
+
+    #[test]
+    fn overwrite_bind_refuses_source_inside_the_target_entry() {
+        let sandbox = Sandbox::new(&[]);
+        let lib_entry = sandbox.vibe_skill("foo");
+        fs::create_dir_all(&lib_entry).unwrap();
+        fs::write(
+            lib_entry.join("SKILL.md"),
+            "---\nname: foo\ndescription: manual-content\n---\n",
+        )
+        .unwrap();
+        let nested = lib_entry.join("sub");
+        fs::create_dir_all(&nested).unwrap();
+        fs::write(
+            nested.join("SKILL.md"),
+            "---\nname: foo\ndescription: x\n---\n",
+        )
+        .unwrap();
+
+        let err = install_skill_from_source_sync(
+            "folder".to_string(),
+            nested.to_string_lossy().to_string(),
+            false,
+            None,
+            Some(true),
+            Some("foo".to_string()),
+        )
+        .unwrap_err();
+        assert!(
+            matches!(&err, VibeError::Path(msg) if msg.contains("内部")),
+            "{:?}",
+            err
+        );
+        // 未被清空
+        assert!(body_of(&lib_entry).contains("manual-content"));
+    }
+
+    #[test]
+    fn overwrite_bind_refuses_to_replace_a_real_copy_with_a_link() {
+        let sandbox = Sandbox::new(&[]);
+        let lib_entry = sandbox.vibe_skill("solid-copy");
+        fs::create_dir_all(&lib_entry).unwrap();
+        fs::write(
+            lib_entry.join("SKILL.md"),
+            "---\nname: solid-copy\ndescription: manual\n---\n",
+        )
+        .unwrap();
+        let source = make_skill(&unique_tmp("src"), "solid-copy", "upstream");
+
+        let err = install_skill_from_source_sync(
+            "folder".to_string(),
+            source.to_string_lossy().to_string(),
+            true, // reference=true：要把真实目录换成链接
+            None,
+            Some(true),
+            Some("solid-copy".to_string()),
+        )
+        .unwrap_err();
+        assert!(
+            matches!(&err, VibeError::Path(msg) if msg.contains("真实副本")),
+            "{:?}",
+            err
+        );
+        // 既没删也没建链，旧内容完整
+        assert!(!vibe_fs::is_link(&lib_entry));
+        assert!(body_of(&lib_entry).contains("manual"));
+        let _ = fs::remove_dir_all(source.parent().unwrap());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn overwrite_bind_never_writes_through_a_link_but_relink_binds() {
+        let sandbox = Sandbox::new(&[]);
+        let upstream = unique_tmp("upstream");
+        let source = make_skill(&upstream, "bind-link", "v1");
+        let lib_entry = sandbox.vibe_skill("bind-link");
+        vibe_fs::create_symlink_with_report(&source, &lib_entry).expect("initial link");
+
+        // 复制式覆盖 = 往引用仓库里写：拒绝
+        let err = bind_folder(&source, true, Some("bind-link")).unwrap_err();
+        assert!(
+            matches!(&err, VibeError::Path(msg) if msg.contains("链接")),
+            "{:?}",
+            err
+        );
+        assert!(vibe_fs::is_link(&lib_entry));
+
+        // 引用装引用：允许改链，溯源落 sidecar（不写进目标仓库）
+        let newer = make_skill(&upstream, "bind-link-2", "v2");
+        std::fs::write(
+            newer.join("SKILL.md"),
+            "---\nname: bind-link\ndescription: v2\n---\n",
+        )
+        .unwrap();
+        let skill = install_skill_from_source_sync(
+            "folder".to_string(),
+            newer.to_string_lossy().to_string(),
+            true,
+            None,
+            Some(true),
+            Some("bind-link".to_string()),
+        )
+        .expect("relink bind");
+        assert!(skill.sources[0].origin.is_some());
+        assert!(vibe_fs::is_link(&lib_entry));
+        assert_eq!(vibe_fs::read_link_target(&lib_entry).unwrap(), newer);
+        assert!(sandbox
+            .vibe_dir
+            .join(".vibe-origin")
+            .join("bind-link.json")
+            .is_file());
+        assert!(!newer.join(".vibe-origin.json").exists());
+        let _ = fs::remove_dir_all(&upstream);
+    }
+
+    #[test]
+    fn npm_baseline_package_skips_skills_cli_and_non_npm_methods() {
+        // skills CLI 的包版本跟的是 CLI 自身，拿它当技能版本基线会恒误报
+        assert_eq!(npm_baseline_package("npx skills@latest add owner/repo"), None);
+        assert_eq!(npm_baseline_package("npx skills add owner/repo"), None);
+        assert_eq!(
+            npm_baseline_package("npx @scope/skill-pack@1.2.3 install foo").as_deref(),
+            Some("@scope/skill-pack")
+        );
+
+        // git 来源不掺和 npm 基线（也不该在此处触网）
+        let mut git = build_install_origin(Path::new("/tmp/whatever"));
+        git.method = SOURCE_METHOD_GIT.to_string();
+        seed_npm_version_baseline(&mut git);
+        assert!(git.version.is_none() && git.package_name.is_none());
+
+        // npx 但包名是 skills CLI：不播基线（不编造版本）
+        let mut cli = build_command_origin(Path::new("/tmp/whatever"), "npx skills add owner/repo");
+        seed_npm_version_baseline(&mut cli);
+        assert!(cli.version.is_none() && cli.package_name.is_none());
+
+        // 已有版本不覆盖
+        let mut seeded = build_command_origin(
+            Path::new("/tmp/whatever"),
+            "npx @scope/skill-pack install foo",
+        );
+        seeded.version = Some("1.0.0".to_string());
+        seed_npm_version_baseline(&mut seeded);
+        assert_eq!(seeded.version.as_deref(), Some("1.0.0"));
+    }
+
+    /// 绑定后必须能真的检测更新：source_path 要落在技能子目录（不是仓库根），
+    /// 否则更新会把整仓库复制进库条目、子树哈希退化成整仓库比对。
+    #[test]
+    fn bind_from_local_git_repo_tracks_the_skill_subtree() {
+        let sandbox = Sandbox::new(&[]);
+        let repo = unique_tmp("upstream-repo");
+        fs::create_dir_all(&repo).unwrap();
+        fs::write(repo.join("README.md"), "# monorepo\n").unwrap();
+        make_skill(&repo.join("skills"), "alpha", "alpha-upstream");
+        make_skill(&repo.join("skills"), "beta", "beta-upstream");
+        git_ok(&repo, &["init", "-b", "main"]);
+        git_ok(&repo, &["config", "user.email", "t@example.com"]);
+        git_ok(&repo, &["config", "user.name", "t"]);
+        git_ok(&repo, &["add", "."]);
+        git_ok(&repo, &["commit", "-m", "initial"]);
+
+        // 库内既有条目：手工放的，无溯源
+        let lib_entry = sandbox.vibe_skill("beta");
+        fs::create_dir_all(&lib_entry).unwrap();
+        fs::write(
+            lib_entry.join("SKILL.md"),
+            "---\nname: beta\ndescription: manual\n---\n",
+        )
+        .unwrap();
+
+        let skill = install_skill_from_source_sync(
+            "git".to_string(),
+            repo.to_string_lossy().to_string(),
+            false,
+            None,
+            Some(true),
+            Some("beta".to_string()),
+        )
+        .expect("bind from local git repo");
+        let origin = skill.sources[0].origin.as_ref().expect("origin written");
+        assert_eq!(origin.method, SOURCE_METHOD_GIT);
+        assert_eq!(origin.url.as_deref(), Some(repo.to_string_lossy().as_ref()));
+        let source_path = PathBuf::from(origin.source_path.as_ref().expect("source_path"));
+        assert!(source_path.ends_with("skills/beta"), "{:?}", source_path);
+        // 库内只应有技能本体，不该混进仓库根的 README/docs
+        assert!(lib_entry.join("SKILL.md").exists());
+        assert!(!lib_entry.join("README.md").exists());
+        assert!(body_of(&lib_entry).contains("beta-upstream"));
+        // 比对基准就是该子树
+        assert_eq!(
+            git_subtree_prefix(&source_path).as_deref(),
+            Some("skills/beta")
+        );
+
+        // 检测管线跑通：无变更时不误报
+        let quiet = check_skill_update_inner("beta").unwrap();
+        assert_eq!(quiet.method, "git");
+        assert!(!quiet.available);
+
+        // 上游只改另一个技能（alpha）→ 本技能不该被误报有更新
+        fs::write(
+            repo.join("skills/alpha/SKILL.md"),
+            "---\nname: alpha\ndescription: alpha-changed\n---\n",
+        )
+        .unwrap();
+        git_ok(&repo, &["commit", "-am", "touch alpha"]);
+        let unrelated = check_skill_update_inner("beta").unwrap();
+        assert!(
+            !unrelated.available,
+            "无关子树变更不应让 beta 显示有更新: {:?}",
+            unrelated
+        );
+
+        // 上游改 beta 自身 → 立刻能检测到，且点更新即生效
+        fs::write(
+            repo.join("skills/beta/SKILL.md"),
+            "---\nname: beta\ndescription: beta-v2\n---\n",
+        )
+        .unwrap();
+        git_ok(&repo, &["commit", "-am", "touch beta"]);
+        let pending = check_skill_update_inner("beta").unwrap();
+        assert!(
+            pending.available,
+            "补标后应能检测到本技能的上游变更: {:?}",
+            pending
+        );
+        apply_skill_update(&lib_entry, "beta", false).expect("apply update after bind");
+        assert!(body_of(&lib_entry).contains("beta-v2"));
+        assert!(!lib_entry.join("README.md").exists());
+        let _ = fs::remove_dir_all(&repo);
+    }
+
+    fn git_ok(dir: &Path, args: &[&str]) {
+        let output = Command::new("git")
+            .arg("-C")
+            .arg(dir)
+            .args(args)
+            .output()
+            .expect("git should start");
+        assert!(
+            output.status.success(),
+            "git {:?} failed: {}",
+            args,
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+
+    #[test]
+    fn find_skill_by_name_accepts_folder_name_match() {
+        // 手工放进库里的技能常是「文件夹名才是用户认的名字」
+        let repo = unique_tmp("repo");
+        let nested = repo.join("packages").join("odd-name");
+        fs::create_dir_all(&nested).unwrap();
+        fs::write(
+            nested.join("SKILL.md"),
+            "---\nname: frontmatter-differs\ndescription: x\n---\n",
+        )
+        .unwrap();
+        assert_eq!(find_skill_by_name(&repo, "odd-name").unwrap(), nested);
+        assert_eq!(
+            find_skill_by_name(&repo, "frontmatter-differs").unwrap(),
+            nested
+        );
+        assert!(find_skill_by_name(&repo, "nope").is_err());
+        let _ = fs::remove_dir_all(&repo);
+    }
+}

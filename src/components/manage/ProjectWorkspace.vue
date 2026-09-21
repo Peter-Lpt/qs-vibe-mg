@@ -19,7 +19,6 @@ import type {
   Skill,
 } from "../../types";
 import SkillDetail from "./SkillDetail.vue";
-import InstallDialog from "../skills/InstallDialog.vue";
 import ConfirmDialog from "../common/ConfirmDialog.vue";
 import AppDialog from "../common/AppDialog.vue";
 
@@ -117,7 +116,7 @@ const selectedProject = ref<Set<string>>(new Set());
 const selectedDeploy = ref<Set<string>>(new Set());
 const busy = ref(false);
 const expandedSkillId = ref<string | null>(null);
-const showInstall = ref(false);
+// 安装弹窗宿主在 App.vue（KeepAlive 下各视图各自渲染会叠窗），这里只发起请求
 
 // ── 子目录解析（§7.6：同名所在目录 > 唯一已存在 > project_subdir_defaults） ──
 function resolveTargetFor(skillId: string, _action: "deploy" | "import" | "detach" | "remove"): ProjectDeploymentTarget | null {
@@ -444,15 +443,13 @@ function displayPath(p: string): string {
           type="button"
           class="inline-flex items-center gap-1 rounded-md px-2.5 py-1 text-[11px] font-medium cursor-pointer"
           style="background: var(--c-primary); color: white;"
-          @click="showInstall = true"
+          @click="appStore.openInstallDialog()"
         >
           <Plus :size="12" />
           {{ t("skills.install") }}
         </button>
       </div>
     </section>
-    <InstallDialog v-if="showInstall" @close="showInstall = false" />
-
     <!-- 搜索 -->
     <div class="relative">
       <Search :size="14" class="pointer-events-none absolute left-3 top-1/2 -translate-y-1/2" style="color: var(--c-text-secondary);" />

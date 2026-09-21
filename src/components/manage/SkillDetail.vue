@@ -12,6 +12,7 @@ import {
   type AgentStatus,
 } from "../../composables/useSkillAgentStatus";
 import { buildIntents, type BatchIntent, type BatchPair } from "../../composables/useBatchActions";
+import { hasUntrackedLibrarySource } from "./manageFilters";
 import { useProjectsStore } from "../../stores/projects";
 import { useAppStore } from "../../stores/app";
 import {
@@ -293,6 +294,9 @@ function formatSourceTime(source: SkillSource): string {
     return source.modified_at;
   }
 }
+
+/** 库内条目无溯源（不是本软件装的）：更新检测永远返回 unknown，给出补标入口 */
+const libraryUntracked = computed(() => hasUntrackedLibrarySource(props.skill));
 
 function updateStatusLabel(status?: string): string {
   if (status === "auto_update") return t("manage.source_update_auto");
@@ -1047,6 +1051,17 @@ function getAgentNameFromPath(path: string): string {
         >
           <CloudDownload :size="11" :class="{ 'animate-spin': checkingUpdate }" />
           {{ updateCheck?.available ? t('manage.skill_update_available') : t('manage.check_skill_update') }}
+        </button>
+        <!-- 补标来源：库内无溯源条目的唯一入口（走同一安装链，后端 overwrite + 防错校验） -->
+        <button
+          v-if="libraryUntracked"
+          class="inline-flex items-center gap-1 rounded-md px-2 py-1 text-[11px] normal-case cursor-pointer transition-colors"
+          style="background: var(--c-surface-hover); color: var(--c-text-secondary); border: 1px solid var(--c-border);"
+          :title="t('manage.bind_source_tip')"
+          @click="appStore.openInstallDialog(props.skill.id)"
+        >
+          <Link2 :size="11" />
+          {{ t("manage.bind_source") }}
         </button>
       </div>
       <div>

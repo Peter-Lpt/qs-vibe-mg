@@ -41,7 +41,7 @@ pub fn load_history() -> Result<HistoryStore, VibeError> {
 }
 
 /// 保存历史记录（P5：临时文件 + 原子 rename；M2：唯一 tmp 名避免并发踩踏）
-pub fn save_history(store: &HistoryStore) -> Result<(), VibeError> {
+fn save_history(store: &HistoryStore) -> Result<(), VibeError> {
     let path = history_path()?;
     let dir = vibe_skills_dir()?;
     if !dir.exists() {
@@ -66,17 +66,6 @@ pub fn record_action(
     mode: Option<&str>,
 ) -> Result<HistoryEntry, VibeError> {
     record_action_with_source(action, skill_id, None, agent_id, mode, None)
-}
-
-/// 记录一条操作历史（批量/同步操作可携带受影响的 skill 列表）
-pub fn record_action_with_skills(
-    action: HistoryAction,
-    skill_id: &str,
-    skill_ids: Option<Vec<String>>,
-    agent_id: Option<&str>,
-    mode: Option<&str>,
-) -> Result<HistoryEntry, VibeError> {
-    record_action_with_source(action, skill_id, skill_ids, agent_id, mode, None)
 }
 
 pub fn record_action_with_source(
@@ -165,18 +154,6 @@ fn record_action_full(
     Ok(entry)
 }
 
-/// 获取最后一条未撤销的记录（用于撤销）
-pub fn last_active_for_undo() -> Result<Option<HistoryEntry>, VibeError> {
-    let store = load_history()?;
-    Ok(store.entries.iter().rev().find(|e| !e.undone).cloned())
-}
-
-/// 获取最后一条已撤销的记录（用于重做）
-pub fn last_undone_for_redo() -> Result<Option<HistoryEntry>, VibeError> {
-    let store = load_history()?;
-    Ok(store.entries.iter().rev().find(|e| e.undone).cloned())
-}
-
 /// 标记记录为已撤销
 pub fn mark_undone(id: &str, undone: bool) -> Result<(), VibeError> {
     let _guard = HISTORY_IO_LOCK
@@ -200,7 +177,7 @@ pub fn clear_history() -> Result<(), VibeError> {
 }
 
 /// 根据 agent_id 解析 Agent 对象
-pub fn resolve_agent(agent_id: &str) -> Result<Agent, VibeError> {
+fn resolve_agent(agent_id: &str) -> Result<Agent, VibeError> {
     let agents = load_agents()?;
     agents
         .into_iter()
@@ -367,7 +344,7 @@ pub fn snapshot_into_trash(target: &Path, bucket: &str, name: &str) -> Result<Pa
 }
 
 /// 在 `dir` 下找 `{prefix}-*` 形态的最新快照（时间戳后缀最大者）
-pub fn find_latest_snapshot(dir: &Path, prefix: &str) -> Option<PathBuf> {
+fn find_latest_snapshot(dir: &Path, prefix: &str) -> Option<PathBuf> {
     let mut best: Option<(String, PathBuf)> = None;
     for entry in fs::read_dir(dir).ok()?.flatten() {
         let name = entry.file_name().to_string_lossy().to_string();
@@ -388,7 +365,7 @@ pub fn find_latest_snapshot(dir: &Path, prefix: &str) -> Option<PathBuf> {
 /// 成功后删除已用掉的快照。
 /// v0.4：快照本身是链接（如删除项目死链/项目链接位后撤销）时，重建链接而非
 /// 复制内容——恢复「删掉的那个东西」的原始形态。
-pub fn restore_snapshot(snapshot: &Path, dest: &Path) -> Result<(), VibeError> {
+fn restore_snapshot(snapshot: &Path, dest: &Path) -> Result<(), VibeError> {
     if !snapshot.exists() && !vibe_fs::is_link(snapshot) {
         return Err(VibeError::Path(format!(
             "快照不存在，无法恢复：{}",

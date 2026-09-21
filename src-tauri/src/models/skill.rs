@@ -136,17 +136,3 @@ fn default_update_status() -> String {
     "unknown".to_string()
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub enum ConflictType {
-    /// 同名但 SKILL.md 内容不同
-    SameNameDiffContent,
-    /// symlink 指向已删除路径
-    DanglingLink,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct SkillIssue {
-    pub skill_id: String,
-    pub issue_type: ConflictType,
-    pub description: String,
-}

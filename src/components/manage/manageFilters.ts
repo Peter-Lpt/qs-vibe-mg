@@ -2,7 +2,12 @@ import { computed, ref, type ComputedRef, type Ref, watch } from "vue";
 import type { Agent, Skill, SkillSource, SkillUpdateCheck } from "../../types";
 
 export type StatusPreset = "all" | "needs_attention" | "linked_any" | "unlinked_all" | "linked_elsewhere";
-export type IssueFilter = "conflict" | "dangling" | "duplicate" | "update_error" | "update_available";
+export type IssueFilter =
+  | "conflict"
+  | "dangling"
+  | "duplicate"
+  | "update_error"
+  | "update_available";
 export type LibraryScope = "missing_library" | "library_only" | "project";
 export type AgentMatch = "any" | "exclude";
 export type SortMode = "status" | "updated" | "name" | "linked_agents";
@@ -11,6 +16,9 @@ export interface ManageFilterState {
   query: string;
   statusPreset: StatusPreset;
   issues: Set<IssueFilter>;
+  /** 中性快筛（非问题）：只看库内无溯源的技能。未标记不算问题，只是「未主动补标」的状态；
+   *  补标入口在技能详情「绑定来源」。 */
+  untrackedOnly: boolean;
   libraryScope: Set<LibraryScope>;
   agentIds: Set<string>;
   agentMatch: AgentMatch;
@@ -124,6 +132,14 @@ export function matchesStatusPreset(
   return !sources.hasAgentSymlink;
 }
 
+/** 库内条目是否缺溯源记录（无 `.vibe-origin.json` / sidecar）——「未标记来源」分面口径 */
+export function hasUntrackedLibrarySource(skill: Skill): boolean {
+  const library = skill.sources.find(
+    (source) => source.from === "vibe-lib" || source.source_kind === "library"
+  );
+  return !!library && !library.origin;
+}
+
 export function matchesIssues(skill: Skill, issues: ReadonlySet<IssueFilter>, updateChecks?: Record<string, SkillUpdateCheck>): boolean {
   if (issues.size === 0) return true;
   return (
@@ -226,7 +242,8 @@ export function filterSkills(
     matchesStatusPreset(skill, state.statusPreset, agents) &&
     matchesIssues(skill, state.issues, updateChecks) &&
     matchesLibraryScope(skill, state.libraryScope, agents) &&
-    matchesAgentScope(skill, state.agentIds, state.agentMatch)
+    matchesAgentScope(skill, state.agentIds, state.agentMatch) &&
+    (!state.untrackedOnly || hasUntrackedLibrarySource(skill))
   );
   return sortSkills(filtered, state.sort, agents);
 }
@@ -303,6 +320,7 @@ export function useManageFilters(
   });
   const statusPreset = ref<StatusPreset>("all");
   const issues = ref<Set<IssueFilter>>(new Set());
+  const untrackedOnly = ref(false);
   const libraryScope = ref<Set<LibraryScope>>(new Set());
   const agentIds = ref<Set<string>>(new Set());
   const agentMatch = ref<AgentMatch>("any");
@@ -312,6 +330,7 @@ export function useManageFilters(
     query: debouncedQuery.value,
     statusPreset: statusPreset.value,
     issues: issues.value,
+    untrackedOnly: untrackedOnly.value,
     libraryScope: libraryScope.value,
     agentIds: agentIds.value,
     agentMatch: agentMatch.value,
@@ -324,6 +343,7 @@ export function useManageFilters(
     Number(Boolean(query.value.trim())) +
     Number(statusPreset.value !== "all") +
     issues.value.size +
+    Number(untrackedOnly.value) +
     libraryScope.value.size +
     Number(agentIds.value.size > 0)
   );
@@ -338,9 +358,15 @@ export function useManageFilters(
     clearQuery();
     statusPreset.value = "all";
     issues.value = new Set();
+    untrackedOnly.value = false;
     libraryScope.value = new Set();
     agentIds.value = new Set();
     agentMatch.value = "any";
+  }
+
+  /** 中性快筛开关（非问题分面）：只看库内未补标来源的技能 */
+  function toggleUntracked() {
+    untrackedOnly.value = !untrackedOnly.value;
   }
 
   function toggleIssue(issue: IssueFilter) {
@@ -397,6 +423,7 @@ export function useManageFilters(
     query,
     statusPreset,
     issues,
+    untrackedOnly,
     libraryScope,
     agentIds,
     agentMatch,
@@ -410,6 +437,7 @@ export function useManageFilters(
     clearQuery,
     clearFilters,
     toggleIssue,
+    toggleUntracked,
     toggleLibraryScope,
     toggleAgent,
     normalizeAgents,

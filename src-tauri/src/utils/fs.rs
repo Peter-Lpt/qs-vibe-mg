@@ -266,7 +266,7 @@ fn create_platform_link(
     })
 }
 
-pub fn classify_io_error(error: &std::io::Error) -> String {
+fn classify_io_error(error: &std::io::Error) -> String {
     match error.kind() {
         std::io::ErrorKind::PermissionDenied => {
             "权限不足。Windows 下请启用开发者模式，或使用管理员权限运行；也可以允许 junction fallback。".to_string()
@@ -312,7 +312,7 @@ pub fn remove_symlink(link: &Path) -> Result<(), VibeError> {
 }
 
 /// 检查路径是否是 symlink（包括 junction）
-pub fn is_symlink(path: &Path) -> bool {
+fn is_symlink(path: &Path) -> bool {
     path.symlink_metadata()
         .map(|m| m.file_type().is_symlink())
         .unwrap_or(false)
@@ -324,7 +324,7 @@ pub fn is_symlink(path: &Path) -> bool {
 /// M10：在 reparse 位之上追加 read_link() 校验——OneDrive 占位目录、挂载卷等
 /// 同样带 reparse 属性但不是链接（read_link 返回 Err），不应被误判为 junction
 #[cfg(windows)]
-pub fn is_junction(path: &Path) -> bool {
+fn is_junction(path: &Path) -> bool {
     use std::os::windows::fs::MetadataExt;
     const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x400;
 
@@ -341,7 +341,7 @@ pub fn is_junction(path: &Path) -> bool {
 }
 
 #[cfg(not(windows))]
-pub fn is_junction(_path: &Path) -> bool {
+fn is_junction(_path: &Path) -> bool {
     false
 }
 

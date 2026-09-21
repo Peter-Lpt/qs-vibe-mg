@@ -26,11 +26,11 @@ pub struct GitProbe {
     pub branch: Option<String>,
 }
 
-pub fn origin_file_path(skill_dir: &Path) -> PathBuf {
+fn origin_file_path(skill_dir: &Path) -> PathBuf {
     skill_dir.join(ORIGIN_FILE)
 }
 
-pub fn origin_sidecar_file_path(skill_dir: &Path) -> Option<PathBuf> {
+fn origin_sidecar_file_path(skill_dir: &Path) -> Option<PathBuf> {
     let parent = skill_dir.parent()?;
     let name = skill_dir.file_name()?.to_string_lossy().to_string();
     Some(parent.join(ORIGIN_SIDECAR_DIR).join(format!("{}.json", name)))
@@ -53,10 +53,8 @@ pub fn build_install_origin(source_path: &Path) -> SkillOrigin {
         source_path: Some(source_path.to_string_lossy().to_string()),
         command: Some(format!("local-folder {}", source_path.to_string_lossy())),
         update_command: None,
-        refresh_command: None,
         package_name: None,
         version: None,
-        sync_mode: Some("copy".to_string()),
         last_checked_at: None,
     }
 }
@@ -77,10 +75,8 @@ pub fn build_command_origin(source_path: &Path, command: &str) -> SkillOrigin {
         source_path: Some(source_path.to_string_lossy().to_string()),
         command: Some(command.to_string()),
         update_command: Some(command.to_string()),
-        refresh_command: Some(command.to_string()),
         package_name: None,
         version: None,
-        sync_mode: Some("copy".to_string()),
         last_checked_at: None,
     }
 }
@@ -98,10 +94,8 @@ pub fn build_git_origin(source_path: &Path, probe: &GitProbe) -> SkillOrigin {
         source_path: Some(source_path.to_string_lossy().to_string()),
         command: Some(format!("git-source {}", source_path.to_string_lossy())),
         update_command: Some("git pull --ff-only".to_string()),
-        refresh_command: Some("git pull --ff-only".to_string()),
         package_name: None,
         version: None,
-        sync_mode: Some("copy".to_string()),
         last_checked_at: None,
     }
 }
@@ -116,13 +110,6 @@ pub fn trust_level_for(origin: Option<&SkillOrigin>) -> String {
             }
         })
         .unwrap_or_else(|| "unknown".to_string())
-}
-
-#[allow(dead_code)]
-pub fn source_method_for(origin: Option<&SkillOrigin>) -> String {
-    origin
-        .map(|o| normalize_source_method(&o.method))
-        .unwrap_or_else(|| UPDATE_STATUS_UNKNOWN.to_string())
 }
 
 pub fn update_status_for(origin: Option<&SkillOrigin>, skill_dir: Option<&Path>) -> String {
@@ -191,7 +178,7 @@ pub fn normalize_source_method(method: &str) -> String {
     }
 }
 
-pub fn infer_provider_from_url(url: &str) -> Option<String> {
+fn infer_provider_from_url(url: &str) -> Option<String> {
     let lower = url.to_ascii_lowercase();
     if lower.contains("github.com") {
         Some("github".to_string())
@@ -204,7 +191,7 @@ pub fn infer_provider_from_url(url: &str) -> Option<String> {
     }
 }
 
-pub fn infer_source_method_from_text(text: &str) -> Option<String> {
+fn infer_source_method_from_text(text: &str) -> Option<String> {
     let lower = text.trim().to_ascii_lowercase();
     if lower.contains("npx ") || lower.starts_with("npx") {
         Some(SOURCE_METHOD_NPX.to_string())
@@ -424,7 +411,6 @@ pub fn refresh_git_origin(origin: &mut SkillOrigin, probe: &GitProbe) {
     origin.commit = Some(probe.commit.clone());
     origin.branch = probe.branch.clone();
     origin.update_command = Some("git pull --ff-only".to_string());
-    origin.refresh_command = Some("git pull --ff-only".to_string());
     origin.last_checked_at = Some(chrono_now());
     if origin.trust_level.trim().is_empty() {
         origin.trust_level = "explicit".to_string();
@@ -525,10 +511,6 @@ fn normalize_loaded_origin(mut origin: SkillOrigin) -> SkillOrigin {
         origin.update_command = origin.command.clone();
     }
 
-    if origin.refresh_command.is_none() {
-        origin.refresh_command = origin.update_command.clone();
-    }
-
     origin
 }
 
@@ -590,7 +572,6 @@ mod tests {
         assert_eq!(origin.source_path.as_deref(), Some("F:/skill-source"));
         assert_eq!(origin.command.as_deref(), Some("npx my-skill"));
         assert_eq!(origin.update_command.as_deref(), Some("npx my-skill"));
-        assert_eq!(origin.refresh_command.as_deref(), Some("npx my-skill"));
     }
 
     fn temp_dir(tag: &str) -> PathBuf {

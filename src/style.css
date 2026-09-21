@@ -389,6 +389,23 @@ body {
   color: var(--c-warning);
 }
 
+/* 「未标记来源」中性快筛：未补标不是问题，不用警示色 */
+.manage-neutral-filter {
+  border-color: var(--c-border);
+  background: var(--c-surface);
+  color: var(--c-text-secondary);
+}
+
+.manage-neutral-filter:hover {
+  border-color: var(--c-text-secondary);
+}
+
+.manage-neutral-filter-active {
+  border-color: var(--c-primary);
+  background: color-mix(in srgb, var(--c-primary) 8%, var(--c-surface));
+  color: var(--c-primary);
+}
+
 .toolbar-control {
   background: var(--c-surface);
   border: 1px solid var(--c-border);

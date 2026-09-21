@@ -24,7 +24,7 @@ export interface BatchIntent {
   needsConfirm: boolean;
 }
 
-export interface BatchResultDetail {
+interface BatchResultDetail {
   skillId: string;
   skillName: string;
   agentId: string;

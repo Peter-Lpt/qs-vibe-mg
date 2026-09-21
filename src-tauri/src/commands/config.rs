@@ -33,7 +33,6 @@ pub async fn suggest_project_roots() -> Result<Vec<ProjectRootSuggestion>, VibeE
 pub async fn update_config(
     theme: Option<String>,
     locale: Option<String>,
-    sync_mode_default: Option<String>,
     max_history: Option<u32>,
     project_roots: Option<Vec<String>>,
     auto_check_updates: Option<bool>,
@@ -43,7 +42,6 @@ pub async fn update_config(
         update_config_sync(
             theme,
             locale,
-            sync_mode_default,
             max_history,
             project_roots,
             auto_check_updates,
@@ -57,7 +55,6 @@ pub async fn update_config(
 fn update_config_sync(
     theme: Option<String>,
     locale: Option<String>,
-    sync_mode_default: Option<String>,
     max_history: Option<u32>,
     project_roots: Option<Vec<String>>,
     auto_check_updates: Option<bool>,
@@ -70,9 +67,6 @@ fn update_config_sync(
     }
     if let Some(l) = locale {
         config.ui.locale = l;
-    }
-    if let Some(s) = sync_mode_default {
-        config.sync_mode_default = s;
     }
     if let Some(m) = max_history {
         // H4：钳制下限，避免 record_action 对空历史 remove(0) panic

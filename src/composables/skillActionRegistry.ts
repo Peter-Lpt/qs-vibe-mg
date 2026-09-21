@@ -20,16 +20,8 @@ export interface SkillActionDefinition {
   removesTarget: boolean;
 }
 
-export const SKILL_ACTIONS: Record<AgentAction, SkillActionDefinition> = {
-  none: {
-    id: "none",
-    labelKey: "",
-    color: "",
-    style: "",
-    priority: 99,
-    mutatesLibrary: false,
-    removesTarget: false,
-  },
+// "none" 是状态语义而非可执行动作，不进动作表（查表方均已用 `?.` 容错）
+export const SKILL_ACTIONS: Partial<Record<AgentAction, SkillActionDefinition>> = {
   sync_to_vibe: {
     id: "sync_to_vibe",
     labelKey: "manage.btn_sync",
@@ -92,10 +84,6 @@ export const SKILL_ACTIONS: Record<AgentAction, SkillActionDefinition> = {
   },
 };
 
-export const ACTION_PRIORITY: AgentAction[] = Object.values(SKILL_ACTIONS)
-  .sort((a, b) => a.priority - b.priority)
-  .map((action) => action.id);
-
 export function actionLabel(t: TFunc, action: AgentAction): string {
   const labelKey = SKILL_ACTIONS[action]?.labelKey;
   return labelKey ? t(labelKey) : "";
@@ -111,11 +99,6 @@ export function cellBtnLabel(t: TFunc, action: AgentAction, agentName: string): 
 export function actionStyle(action: AgentAction): string {
   return SKILL_ACTIONS[action]?.style ?? "";
 }
-
-export function actionColor(action: AgentAction): string {
-  return SKILL_ACTIONS[action]?.color ?? "";
-}
-
 export function actionSuccessLabel(t: TFunc, action: AgentAction, agentName: string): string {
   const successKey = SKILL_ACTIONS[action]?.successKey;
   return successKey ? t(successKey, { agent: agentName }) : "";

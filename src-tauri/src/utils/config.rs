@@ -12,8 +12,6 @@ const CONFIG_FILE: &str = ".vibe-config.json";
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Config {
     pub version: u32,
-    #[serde(default = "default_sync_mode")]
-    pub sync_mode_default: String,
     #[serde(default = "default_agents")]
     pub agents: Vec<AgentConfig>,
     #[serde(default)]
@@ -68,15 +66,12 @@ fn default_close_behavior() -> String {
 pub struct HistoryConfig {
     #[serde(default = "default_max_entries")]
     pub max_entries: u32,
-    #[serde(default = "default_snapshot_max_size_mb")]
-    pub snapshot_max_size_mb: u64,
 }
 
 impl Default for HistoryConfig {
     fn default() -> Self {
         Self {
             max_entries: default_max_entries(),
-            snapshot_max_size_mb: default_snapshot_max_size_mb(),
         }
     }
 }
@@ -103,10 +98,6 @@ pub struct AgentConfig {
     pub project_subdir: Option<String>,
 }
 
-fn default_sync_mode() -> String {
-    "symlink".to_string()
-}
-
 fn default_project_deploy_mode() -> String {
     "copy".to_string()
 }
@@ -121,10 +112,6 @@ fn default_locale() -> String {
 
 fn default_max_entries() -> u32 {
     50
-}
-
-fn default_snapshot_max_size_mb() -> u64 {
-    100
 }
 
 fn default_true() -> bool {
@@ -223,7 +210,7 @@ pub fn project_skill_subdir_sandbox(config: &Config) -> Vec<String> {
 }
 
 fn normalize_agent_kind(id: &str, kind: &str) -> String {
-    if id == "agents-shared" || id == "agents-common" {
+    if id == "agents-shared" {
         "common".to_string()
     } else if kind.trim().is_empty() {
         default_agent_kind()
@@ -306,7 +293,6 @@ fn ensure_builtin_agents(config: &mut Config) -> Result<(), VibeError> {
 pub fn default_config() -> Config {
     Config {
         version: 1,
-        sync_mode_default: default_sync_mode(),
         agents: default_agents(),
         project_roots: default_project_roots(),
         ui: UiConfig::default(),

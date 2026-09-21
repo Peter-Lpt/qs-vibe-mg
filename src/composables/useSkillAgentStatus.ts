@@ -1,9 +1,8 @@
 import { computed, type Ref } from "vue";
 import type { Skill, Agent, SkillSource } from "../types";
-import { ACTION_PRIORITY } from "./skillActionRegistry";
 import { getPluginAgentId } from "../components/manage/manageFilters";
 export type { AgentAction, TFunc } from "./skillActionRegistry";
-export { actionLabel, actionStyle, cellBtnLabel } from "./skillActionRegistry";
+export { actionStyle, cellBtnLabel } from "./skillActionRegistry";
 import type { AgentAction, TFunc } from "./skillActionRegistry";
 
 export type AgentStatusType =
@@ -147,35 +146,12 @@ export function useSkillAgentStatus(
 
   const totalCount = computed(() => allAgentStatuses.value.length);
 
-  const summary = computed(() => {
-    const statuses = allAgentStatuses.value;
-    const needsAction = statuses.filter(
-      (s) =>
-        s.status === "dangling" ||
-        s.status === "linked_elsewhere"
-    );
-    const unlinked = statuses.filter((s) => s.status === "unlinked");
-    const dangling = statuses.filter((s) => s.status === "dangling");
-    const priority = ACTION_PRIORITY.find((a) =>
-      statuses.some((s) => s.action === a)
-    );
-    return {
-      synced: syncedCount.value,
-      total: totalCount.value,
-      needsAction: needsAction.length,
-      unlinked: unlinked.length,
-      dangling: dangling.length,
-      primaryAction: priority ?? "none",
-    };
-  });
-
   return {
     vibeSource,
     allAgentStatuses,
     groupedStatuses,
     syncedCount,
     totalCount,
-    summary,
   };
 }
 
@@ -188,7 +164,7 @@ function meta(type: AgentStatusType, t: TFunc) {
   };
 }
 
-export function samePath(a: string, b: string): boolean {
+function samePath(a: string, b: string): boolean {
   return normalizePath(a) === normalizePath(b);
 }
 

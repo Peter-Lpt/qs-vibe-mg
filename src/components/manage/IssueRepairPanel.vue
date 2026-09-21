@@ -9,7 +9,6 @@ export type RepairGroupId = "conflict" | "dangling" | "missing_lib" | "project_o
 const props = defineProps<{
   skills: Skill[];
   agents: Agent[];
-  compact?: boolean;
 }>();
 
 const emit = defineEmits<{
@@ -29,7 +28,6 @@ const groups = computed(() => {
       icon: "TriangleAlert",
       color: "var(--c-warning)",
       skills: props.skills.filter((skill) => skill.has_conflict),
-      actionable: true,
     },
     {
       id: "dangling" as const,
@@ -37,7 +35,6 @@ const groups = computed(() => {
       icon: "CircleSlash",
       color: "var(--c-danger)",
       skills: props.skills.filter((skill) => skill.has_dangling),
-      actionable: true,
     },
     {
       id: "missing_lib" as const,
@@ -48,7 +45,6 @@ const groups = computed(() => {
         const c = classifySkillSources(skill, props.agents);
         return !c.hasLibrary && c.hasAgent && c.hasProject;
       }),
-      actionable: true,
     },
     {
       // v0.4（§7.4-3）：仅项目存在的技能——承接「并入库」入口（项目工作区处理）
@@ -60,7 +56,6 @@ const groups = computed(() => {
         const c = classifySkillSources(skill, props.agents);
         return !c.hasLibrary && !c.hasAgent && c.hasProject;
       }),
-      actionable: true,
     },
     {
       id: "linked_elsewhere" as const,
@@ -71,7 +66,6 @@ const groups = computed(() => {
         const c = classifySkillSources(skill, props.agents);
         return c.hasLinkedElsewhere;
       }),
-      actionable: true,
     },
   ];
   return data.filter((group) => group.skills.length > 0);
@@ -94,8 +88,8 @@ function handleGroupClick(group: (typeof groups.value)[number]) {
 <template>
   <div
     v-if="groups.length > 0"
-    :class="props.compact ? 'rounded-lg border p-2.5' : 'workspace-panel'"
-    :style="props.compact ? { borderColor: 'var(--c-border-subtle)', background: 'var(--c-bg)' } : undefined"
+    class="rounded-lg border p-2.5"
+    style="border-color: var(--c-border-subtle); background: var(--c-bg);"
   >
     <div class="mb-2 flex items-center gap-2">
       <CircleAlert :size="14" style="color: var(--c-warning);" />
@@ -108,14 +102,13 @@ function handleGroupClick(group: (typeof groups.value)[number]) {
     </div>
     <div
       class="grid grid-cols-1 gap-1.5 sm:grid-cols-2"
-      :style="props.compact ? undefined : { gridTemplateColumns: 'repeat(auto-fit, minmax(150px, 1fr))' }"
     >
       <button
         v-for="group in groups"
         :key="group.id"
         type="button"
-        :class="props.compact ? 'rounded-md border px-2.5 py-2 text-left cursor-pointer transition-colors hover:bg-[var(--c-surface-hover)]' : 'agent-overview-card px-3 py-2.5 text-left cursor-pointer transition-colors hover:bg-[var(--c-surface-hover)]'"
-        :style="props.compact ? { borderColor: 'var(--c-border-subtle)' } : undefined"
+        class="rounded-md border px-2.5 py-2 text-left cursor-pointer transition-colors hover:bg-[var(--c-surface-hover)]"
+        style="border-color: var(--c-border-subtle);"
         @click="handleGroupClick(group)"
       >
         <div class="flex items-center gap-2">

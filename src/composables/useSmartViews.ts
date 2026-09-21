@@ -1,9 +1,8 @@
 import { computed, type ComputedRef, type Ref } from "vue";
-import type { Agent, Skill, SkillUpdateCheck, SmartViewId, ViewId } from "../types";
+import type { Agent, Skill, SkillUpdateCheck, SmartViewId } from "../types";
 import type { LibraryScope, ManageFilterState } from "../components/manage/manageFilters";
 import { computeFacetCounts } from "../components/manage/manageFilters";
 
-export type { SmartViewId, ViewId };
 
 export interface SmartViewDef {
   id: SmartViewId;

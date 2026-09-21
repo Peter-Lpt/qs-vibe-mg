@@ -65,6 +65,18 @@ export const useAppStore = defineStore("app", () => {
 
   const theme = ref<ThemeMode>(readStoredTheme());
   const locale = ref<Locale>(readStoredLocale());
+
+  /**
+   * 安装/补标来源弹窗的请求位（宿主统一在 App.vue 渲染，避免三个 KeepAlive 视图各自挂一份）。
+   * skillId 非空 = 绑定入口：后端 overwrite=true + expected_skill_id=skillId。
+   */
+  const installRequest = ref<{ skillId: string | null } | null>(null);
+  function openInstallDialog(skillId?: string) {
+    installRequest.value = { skillId: skillId ?? null };
+  }
+  function closeInstallDialog() {
+    installRequest.value = null;
+  }
   const scopeContext = ref<ScopeContext>(readStoredScope());
   const resolvedTheme = ref<"light" | "dark">("light");
   const config = ref<AppConfig | null>(null);
@@ -266,6 +278,9 @@ export const useAppStore = defineStore("app", () => {
   return {
     theme,
     locale,
+    installRequest,
+    openInstallDialog,
+    closeInstallDialog,
     resolvedTheme,
     config,
     projectRootSuggestions,

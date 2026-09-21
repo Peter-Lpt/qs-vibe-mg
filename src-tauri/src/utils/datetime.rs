@@ -25,7 +25,7 @@ pub fn system_time_to_iso(time: SystemTime) -> String {
 }
 
 /// 将天数转换为年月日
-pub fn days_to_ymd(mut days: u64) -> (u64, u64, u64) {
+fn days_to_ymd(mut days: u64) -> (u64, u64, u64) {
     days += 719468;
     let era = days / 146097;
     let doe = days % 146097;

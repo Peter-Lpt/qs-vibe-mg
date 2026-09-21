@@ -630,24 +630,9 @@ fn batch_project_link_action_sync(
     }
     Ok(result)
 }
-
 /// 移除项目副本（真实目录 trash 可找回；链接仅摘除）。历史 DeleteProjectSource。
-#[tauri::command]
-pub async fn remove_project_copy(
-    skill_id: String,
-    root: String,
-    subdir: String,
-) -> Result<String, VibeError> {
-    tauri::async_runtime::spawn_blocking(move || {
-        remove_project_copy_sync(&skill_id, &root, &subdir)
-    })
-    .await
-    .map_err(|error| {
-        VibeError::Path(format!("remove_project_copy task failed: {}", error))
-    })?
-}
-
-pub(crate) fn remove_project_copy_sync(skill_id: &str, root: &str, subdir: &str) -> Result<String, VibeError> {
+pub(crate) fn remove_project_copy_sync(
+    skill_id: &str, root: &str, subdir: &str) -> Result<String, VibeError> {
     validate_skill_id(skill_id)?;
     let target = resolve_project_target(root, subdir)?;
     let dest = target.skills_dir.join(skill_id);

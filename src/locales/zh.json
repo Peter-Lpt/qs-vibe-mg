@@ -112,6 +112,8 @@
     "will_create_tag": "将创建"
   },
   "manage": {
+    "bind_source": "绑定来源",
+    "bind_source_tip": "该技能不是在本软件里安装的，没有来源记录，无法检测更新。点这里补标来源。",
     "title": "软连接管理",
     "workspace_hint": "集中查看来源、链接状态和需要修复的技能分布。",
     "status_all": "全部",
@@ -190,6 +192,8 @@
     "update_errors": "有 {count} 个更新检测异常",
     "filter_update_errors": "筛选更新异常",
     "filter_update_available": "有更新 {count}",
+    "filter_no_source": "未标记来源 {count}",
+    "filter_no_source_tip": "未标记来源不是问题：这些技能不是在本软件里安装的。想启用更新检测时，可在技能详情里主动补标来源。",
     "workbench_scroll_drag": "拖动控制 Agent 横向滚动",
     "source_update_unknown": "更新未知",
     "source_update_hint": "更新边界：只有 provenance 中存在可回放更新路由时才允许自动更新，否则只能 best-effort 或未知。",
@@ -417,7 +421,15 @@
     "install_project_hint": "安装到项目始终使用复制（Git 友好，换机不失效）；副本不记录来源，不会自动检测上游更新",
     "install_subdir_required": "请先选择技能子目录",
     "install_root_required": "还没有可选的项目，请先在设置中添加项目根目录",
-    "install_project_success": "已把「{name}」安装到 {target}"
+    "install_project_success": "已把「{name}」安装到 {target}",
+    "bind_source_title": "绑定来源",
+    "bind_source_submit": "绑定并写入来源",
+    "bind_source_binding": "校验来源中…",
+    "install_bind_success": "已为「{name}」写入来源记录",
+    "bind_hint": "为库内既有的「{skill}」绑定来源：系统会先校验来源可访问，再写入溯源记录；若来源内容与库内不一致，将快照旧内容后覆盖（历史里可撤销）。",
+    "bind_command_hint": "命令的真实上游会被自动识别：形如 npx skills add <仓库> 的命令按 Git 来源记录（比对仓库内容而非 CLI 包版本），后续更新走 git pull。",
+    "install_overwrite": "覆盖中心库内的同名技能",
+    "install_overwrite_hint": "库内已有同名条目时会先快照旧内容（可撤销），再原地替换并写入新的来源记录；各 Agent 的链接不受影响。"
   },
   "agents": {
     "add": "添加 Agent",

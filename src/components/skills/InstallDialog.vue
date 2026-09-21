@@ -22,6 +22,11 @@ const emit = defineEmits<{
   close: [];
 }>();
 
+const props = defineProps<{
+  /** 非空 = 绑定入口：给库内这条既有技能补标来源（后端 overwrite + expected_skill_id） */
+  bindSkillId?: string;
+}>();
+
 useEscapeKey(() => {
   // M4：安装/链接进行中不允许 Esc 静默关闭丢失反馈
   if (!busy.value) emit("close");
@@ -30,6 +35,8 @@ useEscapeKey(() => {
 const sourceMode = ref<"folder" | "git" | "command">("folder");
 const sourceValue = ref("");
 const referenceInstall = ref(false);
+/** 库内已有同名条目：快照旧内容后原地替换并写入新溯源（补标来源的唯一可行路径） */
+const overwriteExisting = ref(Boolean(props.bindSkillId));
 const installing = ref(false);
 const installError = ref<string | null>(null);
 
@@ -38,8 +45,12 @@ const installError = ref<string | null>(null);
 // （后端恒为复制、同名已存在报错；与「自动链接 agent」「reference」互斥，§5.1 动作7）。
 type InstallLocation = "library" | "project";
 
-/** 项目上下文（scopeRoot 非空）预选「项目副本」= 当前项目；全局上下文默认库 */
-const installLocation = ref<InstallLocation>(appStore.scopeRoot ? "project" : "library");
+const isBind = computed(() => Boolean(props.bindSkillId));
+
+/** 项目上下文（scopeRoot 非空）预选「项目副本」= 当前项目；全局上下文默认库。绑定入口锁定库 */
+const installLocation = ref<InstallLocation>(
+  !props.bindSkillId && appStore.scopeRoot ? "project" : "library"
+);
 // scope 的 root 与 targets 的 root 同为配置原样字符串，直接作为预选值
 const projectRoot = ref<string>(appStore.scopeRoot ?? "");
 const projectSubdir = ref<string>("");
@@ -290,8 +301,23 @@ async function handleInstall() {
       value,
       // 项目安装后端恒为复制（不写 reference）；传 false 明示，UI 已隐藏开关
       isProjectInstall.value ? false : referenceInstall.value,
-      target
+      target,
+      // 绑定入口恒覆盖（expectedSkillId 后端防错：源解析出的名字不一致就中止）
+      isProjectInstall.value ? false : overwriteExisting.value,
+      props.bindSkillId ?? null
     );
+
+    if (isBind.value) {
+      // 补标完成：先重拉列表（安装回执不带 linked_agents / 项目部署项），
+      // 再立刻跑一次检测（绕过 TTL 缓存），徽章从「未知」切到真实来源口径
+      await skillsStore.refreshSkills();
+      await skillsStore.checkSkillUpdate(skill.id, true).catch((e: unknown) => {
+        console.error("update check after bind failed:", e);
+      });
+      toast.show(t("skills.install_bind_success", { name: skill.name || skill.id }), "success");
+      emit("close");
+      return;
+    }
 
     if (isProjectInstall.value) {
       // 直装项目：不产库技能、不链接 agent；刷新列表后 toast 成功并关闭
@@ -339,7 +365,8 @@ async function handleInstall() {
 
 const submitLabel = computed(() => {
   if (linking.value) return t("skills.install_linking");
-  if (!installing.value) return t("skills.install");
+  if (isBind.value && installing.value) return t("skills.bind_source_binding");
+  if (!installing.value) return isBind.value ? t("skills.bind_source_submit") : t("skills.install");
   return sourceMode.value === "command"
     ? t("skills.install_command_running")
     : t("app.loading");
@@ -352,14 +379,14 @@ const submitLabel = computed(() => {
       class="modal-backdrop fixed inset-0 z-50 flex items-center justify-center p-4"
       role="dialog"
       aria-modal="true"
-      :aria-label="t('skills.install')"
+      :aria-label="isBind ? t('skills.bind_source_title') : t('skills.install')"
       @click.self="!busy && emit('close')"
     >
       <div
         class="modal-shell w-full max-w-[560px]"
       >
         <div class="modal-header">
-          <h3 class="text-[15px] font-semibold" style="color: var(--c-text);">{{ t("skills.install") }}</h3>
+          <h3 class="text-[15px] font-semibold" style="color: var(--c-text);">{{ isBind ? t("skills.bind_source_title") : t("skills.install") }}</h3>
         </div>
 
         <div class="modal-body">
@@ -384,8 +411,8 @@ const submitLabel = computed(() => {
             </button>
           </div>
 
-          <!-- v0.4 M3 §7.2：安装位置（模式选择之后、来源输入之前） -->
-          <div class="install-location-section">
+          <!-- v0.4 M3 §7.2：安装位置（模式选择之后、来源输入之前）；绑定入口锁定中心库，不展示 -->
+          <div v-if="!isBind" class="install-location-section">
             <label class="install-field-label">{{ t("skills.install_location_label") }}</label>
             <div class="grid grid-cols-2 gap-2">
               <label
@@ -477,6 +504,30 @@ const submitLabel = computed(() => {
           <p class="install-field-hint">
             {{ currentHint }}
           </p>
+          <!-- 绑定入口的口径说明：npx 命令的真实上游是 git 仓库，不是 npm 上的 CLI 包 -->
+          <p v-if="isBind" class="install-field-hint" style="color: var(--c-primary);">
+            {{
+              sourceMode === "command"
+                ? t("skills.bind_command_hint")
+                : t("skills.bind_hint", { skill: bindSkillId })
+            }}
+          </p>
+          <!-- 补标/重装入口：库内同名条目允许覆盖（项目直装走分发语义，不展示） -->
+          <template v-if="!isProjectInstall">
+            <label class="install-reference-option">
+              <input
+                v-model="overwriteExisting"
+                type="checkbox"
+                :disabled="busy || isBind"
+                class="h-3.5 w-3.5 cursor-pointer rounded"
+                style="accent-color: var(--c-primary);"
+              />
+              <span>{{ t("skills.install_overwrite") }}</span>
+            </label>
+            <p class="install-reference-hint">
+              {{ t("skills.install_overwrite_hint") }}
+            </p>
+          </template>
           <!-- 项目直装恒为复制：reference 开关隐藏（§5.1 动作7 互斥），选回库恢复原样 -->
           <template v-if="!isProjectInstall">
             <label class="install-reference-option">

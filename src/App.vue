@@ -16,6 +16,7 @@ import AppSidebar from "./components/layout/AppSidebar.vue";
 import SkillsView from "./components/manage/SkillsView.vue";
 import PluginSkillsView from "./components/manage/PluginSkillsView.vue";
 import ProjectWorkspace from "./components/manage/ProjectWorkspace.vue";
+import InstallDialog from "./components/skills/InstallDialog.vue";
 import HistoryTab from "./components/history/HistoryTab.vue";
 import SettingsPage from "./components/settings/SettingsPage.vue";
 import ToastContainer from "./components/common/ToastContainer.vue";
@@ -253,6 +254,14 @@ onUnmounted(() => {
       <HistoryTab v-else-if="appStore.activeView === 'history'" :key="'history'" />
       <SettingsPage v-else :key="'settings'" />
     </KeepAlive>
+
+    <!-- 安装/补标来源弹窗：单一宿主（App 层）。三个视图都在 KeepAlive 里，
+         若各自渲染弹窗，切视图时 teleported 遮罩会悬留在新视图之上 -->
+    <InstallDialog
+      v-if="appStore.installRequest"
+      :bind-skill-id="appStore.installRequest.skillId ?? undefined"
+      @close="appStore.closeInstallDialog()"
+    />
   </AppLayout>
   <ToastContainer />
 </template>

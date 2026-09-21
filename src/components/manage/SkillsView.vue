@@ -10,10 +10,10 @@ import { useBatchActions, type BatchIntent } from "../../composables/useBatchAct
 import SkillRow from "./SkillRow.vue";
 import IssueRepairPanel, { type RepairGroupId } from "./IssueRepairPanel.vue";
 import BatchResultPanel from "./BatchResultPanel.vue";
-import InstallDialog from "../skills/InstallDialog.vue";
 import SkeletonCard from "../common/SkeletonCard.vue";
 
 import {
+  hasUntrackedLibrarySource,
   useManageFilters,
   useManageSelection,
   type LibraryScope,
@@ -99,6 +99,11 @@ const statsItems = computed<{ key: StatsKind; label: string; value: number; icon
   { key: "unlinked", label: t("sidebar.view_unlinked"), value: stats.value.unlinked, icon: "CircleDashed", color: "var(--c-text-tertiary)" },
   { key: "issues", label: t("sidebar.view_attention"), value: stats.value.issues, icon: "TriangleAlert", color: "var(--c-warning)" },
 ]);
+
+/** 「未标记来源」全局数（库内无溯源条目）：与分面同源，不随其它筛选浮动 */
+const untrackedSourceCount = computed(
+  () => skillsStore.skills.filter(hasUntrackedLibrarySource).length
+);
 
 // 统计卡 → 视图/筛选快捷入口
 function goToStats(kind: "all" | "linked" | "unlinked" | "issues") {
@@ -187,6 +192,7 @@ const userFilterCount = computed(
     Number(props.view !== "all") +
     Number(Boolean(filterModel.query.value.trim())) +
     filterModel.issues.value.size +
+    Number(filterModel.untrackedOnly.value) +
     userScopes.value.length +
     Number(filterModel.agentIds.value.size > 0)
 );
@@ -214,6 +220,13 @@ const tokens = computed<Token[]>(() => {
       key: `issue-${issue}`,
       label: t(`manage.status_${issue}`),
       onRemove: () => filterModel.removeIssue(issue),
+    });
+  }
+  if (filterModel.untrackedOnly.value) {
+    list.push({
+      key: "untracked",
+      label: t("manage.filter_no_source", { count: untrackedSourceCount.value }),
+      onRemove: () => filterModel.toggleUntracked(),
     });
   }
   for (const scope of userScopes.value) {
@@ -296,8 +309,11 @@ function deselectAllSkills() {
   selectionModel.clearSelection();
 }
 
-// ── 安装 ──────────────────────────────────
-const showInstall = ref(false);
+// ── 安装 / 补标来源 ─────────────────────────
+// 弹窗宿主在 App.vue（KeepAlive 下各视图各自渲染会叠窗），这里只发起请求
+function openInstall() {
+  appStore.openInstallDialog();
+}
 
 // ── 刷新 / 更新检查 ──────────────────────────────────
 async function refreshManageData() {
@@ -413,10 +429,6 @@ onUnmounted(() => {
   document.removeEventListener("pointerdown", handlePointerDown);
   getScrollContainer()?.removeEventListener("scroll", handleScroll);
 });
-
-defineExpose({
-  clearSelection: selectionModel.clearSelection,
-});
 </script>
 
 <template>
@@ -477,7 +489,7 @@ defineExpose({
               style="background: var(--c-danger); color: white;"
             >{{ skillsStore.updateErrorCount }}</span>
           </button>
-          <button class="action-toolbar-primary" @click="showInstall = true">
+          <button class="action-toolbar-primary" @click="openInstall()">
             <Plus :size="15" />
             {{ t("skills.install") }}
           </button>
@@ -588,6 +600,19 @@ defineExpose({
             <RefreshCw :size="12" />
             {{ t("manage.filter_update_available", { count: availableUpdateCount }) }}
           </button>
+          <!-- 「未标记来源」中性快筛（非问题）：未补标只是未主动标记，不算异常；
+               点击只看未补标项，补标入口在技能详情「绑定来源」 -->
+          <button
+            v-if="untrackedSourceCount > 0"
+            type="button"
+            class="manage-update-filter manage-neutral-filter"
+            :class="{ 'manage-update-filter-active manage-neutral-filter-active': filterModel.untrackedOnly.value }"
+            :title="t('manage.filter_no_source_tip')"
+            @click="filterModel.toggleUntracked()"
+          >
+            <Info :size="12" />
+            {{ t("manage.filter_no_source", { count: untrackedSourceCount }) }}
+          </button>
         </div>
       </div>
 
@@ -612,7 +637,6 @@ defineExpose({
       <IssueRepairPanel
         :skills="skillsStore.skills"
         :agents="detectedAgents"
-        compact
         @filter-group="handleFilterGroup"
       />
     </section>
@@ -636,7 +660,7 @@ defineExpose({
         <h3>{{ t("skills.no_skills") }}</h3>
         <p>{{ t("skills.no_skills_hint") }}</p>
         <div class="manage-empty-actions">
-          <button class="manage-empty-primary" type="button" @click="showInstall = true">
+          <button class="manage-empty-primary" type="button" @click="openInstall()">
             {{ t("skills.install") }}
           </button>
         </div>
@@ -654,7 +678,7 @@ defineExpose({
             <X :size="14" />
             {{ t("manage.clear_filters") }}
           </button>
-          <button class="manage-empty-primary" type="button" @click="showInstall = true">
+          <button class="manage-empty-primary" type="button" @click="openInstall()">
             {{ t("skills.install") }}
           </button>
         </div>
@@ -875,8 +899,6 @@ defineExpose({
     :result="batchResult"
     @close="closeBatchResult"
   />
-
-  <InstallDialog v-if="showInstall" @close="showInstall = false" />
 
   <!-- 回到顶部 -->
   <Transition

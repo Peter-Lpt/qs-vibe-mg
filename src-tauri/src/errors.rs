@@ -30,12 +30,6 @@ pub enum VibeError {
     #[error("History error: {0}")]
     History(String),
 
-    #[error("No operation to undo")]
-    NothingToUndo,
-
-    #[error("No operation to redo")]
-    NothingToRedo,
-
     #[error("Can only undo the most recent undoable entry")]
     UndoNotLatest,
 

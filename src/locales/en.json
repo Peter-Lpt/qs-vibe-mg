@@ -112,6 +112,8 @@
     "will_create_tag": "will create"
   },
   "manage": {
+    "bind_source": "Bind source",
+    "bind_source_tip": "This skill was not installed through QS-Vibe, so it has no provenance record and cannot be checked for updates. Click to attach a source.",
     "title": "Symlink Management",
     "workspace_hint": "Review sources, link states, and skills that need repair in one workspace.",
     "status_all": "All",
@@ -194,6 +196,8 @@
     "update_errors": "{count} update check errors",
     "filter_update_errors": "Filter update errors",
     "filter_update_available": "Update available ({count})",
+    "filter_no_source": "No provenance ({count})",
+    "filter_no_source_tip": "Not a problem: these skills were not installed through QS-Vibe. To enable update checks, attach a source from the skill detail view.",
     "workbench_scroll_drag": "Drag to scroll agents",
     "source_update_unknown": "Update unknown",
     "source_update_hint": "Update boundary: automatic only when provenance contains a replayable update route; otherwise best-effort or unknown.",
@@ -417,7 +421,15 @@
     "install_project_hint": "Project installs are always plain copies (Git-friendly, no machine-specific links); copies don't track provenance, so upstream updates aren't detected automatically",
     "install_subdir_required": "Please choose a skills folder first",
     "install_root_required": "No project available yet — add a project root in Settings first",
-    "install_project_success": "Installed \"{name}\" to {target}"
+    "install_project_success": "Installed \"{name}\" to {target}",
+    "bind_source_title": "Bind source",
+    "bind_source_submit": "Bind & record provenance",
+    "bind_source_binding": "Verifying source…",
+    "install_bind_success": "Provenance recorded for \"{name}\"",
+    "bind_hint": "Attach provenance to the existing library entry \"{skill}\": the source is verified first, then recorded. If the source content differs from the library copy, the old content is snapshotted (undoable) and replaced.",
+    "bind_command_hint": "The real upstream of a command is detected automatically: commands like npx skills add <repo> are recorded as a Git source (compared against repository content, not the CLI package version), and later updates run git pull.",
+    "install_overwrite": "Overwrite the skill with the same name in the library",
+    "install_overwrite_hint": "If an entry with the same name exists, its old content is snapshotted first (undoable), then replaced in place with fresh provenance; agent links are unaffected."
   },
   "agents": {
     "add": "Add Agent",

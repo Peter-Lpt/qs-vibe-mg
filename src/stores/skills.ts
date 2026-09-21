@@ -150,7 +150,10 @@ export const useSkillsStore = defineStore("skills", () => {
     sourceMode: string,
     sourceValue: string,
     reference = false,
-    target?: SyncTarget | null
+    target?: SyncTarget | null,
+    // 补标来源：overwrite=库内同名条目允许快照后覆盖；expectedSkillId=防错（源解析名字不一致即中止）
+    overwrite = false,
+    expectedSkillId?: string | null
   ): Promise<Skill> {
     const skill = await invoke<Skill>("install_skill_from_source", {
       sourceMode,
@@ -158,6 +161,8 @@ export const useSkillsStore = defineStore("skills", () => {
       reference,
       // v0.4 动作7：null/undefined=装库（现状）；{kind:"project"}=直装到项目
       target: target ?? null,
+      overwrite,
+      expectedSkillId: expectedSkillId ?? null,
     });
     // 整体替换数组引用（而非原地 push/替换），确保 App 层的 [skills, length] watch 触发
     const i = skills.value.findIndex((s) => s.id === skill.id);

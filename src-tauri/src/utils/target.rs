@@ -10,16 +10,14 @@
 use std::path::{Path, PathBuf};
 
 use crate::errors::VibeError;
-use crate::models::sync::{LinkTarget, Scope, SyncTarget};
-use crate::utils::config::{
-    load_agents, load_config, project_skill_subdir_sandbox, Config,
-};
+use crate::models::sync::{LinkTarget, Scope};
+use crate::utils::config::{load_config, project_skill_subdir_sandbox, Config};
 use crate::utils::fs as vibe_fs;
 use crate::utils::path::expand_tilde;
 
 /// 配置中的项目根：(配置原样字符串, 展开后绝对路径)。
 /// 比对统一走 `normalize_root_str`（trim + `\`→`/`）+ `expand_tilde`。
-pub fn configured_project_roots() -> Result<Vec<(String, PathBuf)>, VibeError> {
+fn configured_project_roots() -> Result<Vec<(String, PathBuf)>, VibeError> {
     Ok(configured_project_roots_from(&load_config()?))
 }
 
@@ -101,27 +99,6 @@ pub fn resolve_project_target(root: &str, subdir: &str) -> Result<LinkTarget, Vi
         project_root: Some(matched.0),
         project_subdir: Some(subdir.to_string()),
     })
-}
-
-/// 将 SyncTarget（IPC 载体）解析为 LinkTarget。
-/// Agent 目标命中失败时报 AgentNotFound（与既有命令一致）；
-/// 安装/认领目前只接受项目目标（agent 目标 = 现状走 create_link，不经本通道）。
-/// 设计 §4.1 的 API 面保留项：现调用点在 skills.rs 内联分流，本函数供后续统一入口。
-#[allow(dead_code)]
-pub fn resolve_sync_target(target: &SyncTarget) -> Result<LinkTarget, VibeError> {
-    match target {
-        SyncTarget::Project { root, subdir } => resolve_project_target(root, subdir),
-        SyncTarget::Agent { agent_id } => {
-            let agents = load_agents()?;
-            let agent = agents
-                .iter()
-                .find(|a| a.id == *agent_id)
-                .ok_or_else(|| VibeError::AgentNotFound {
-                    agent_id: agent_id.clone(),
-                })?;
-            Ok(LinkTarget::from_agent(agent))
-        }
-    }
 }
 
 /// 项目路径守卫：目标路径必须位于项目根内（含根本身）。

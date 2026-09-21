@@ -72,7 +72,6 @@ pub fn expand_tilde(path: &str) -> Result<PathBuf, VibeError> {
 /// vibe 库内的保留名：任何 skill 目录不得占用（与库级状态文件/目录冲突）
 pub const RESERVED_SKILL_NAMES: &[&str] = &[
     ".trash",
-    ".sources",
     ".vibe-config.json",
     ".vibe-history.json",
     ".vibe-update-checks.json",

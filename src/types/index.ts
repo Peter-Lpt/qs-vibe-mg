@@ -104,7 +104,6 @@ export interface HistoryEntry {
 
 export interface AppConfig {
   version: number;
-  sync_mode_default: string;
   agents: AgentConfig[];
   project_roots: string[];
   /** v0.4：库→项目分发的默认方式（"copy" | "symlink"，默认 copy） */
@@ -119,7 +118,6 @@ export interface AppConfig {
   };
   history: {
     max_entries: number;
-    snapshot_max_size_mb: number;
   };
 }
 
@@ -148,14 +146,6 @@ export type SmartViewId =
   | "plugins";
 
 export type ViewId = SmartViewId | "history" | "settings";
-
-export type ConflictType = "SameNameDiffContent" | "DanglingLink";
-
-export interface SkillIssue {
-  skill_id: string;
-  issue_type: ConflictType;
-  description: string;
-}
 
 // ==================== v0.4 项目级 Skill 管理 ====================
 
