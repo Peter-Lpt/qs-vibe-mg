@@ -10,15 +10,21 @@ export const useHistoryStore = defineStore("history", () => {
   const searchQuery = ref("");
   const actionFilter = ref("");
 
+  // 竞态守卫：undo/redo 后都会 fetchHistory，慢的旧响应可能覆盖新结果
+  let historyRequestId = 0;
+
   async function fetchHistory() {
+    const requestId = ++historyRequestId;
     loading.value = true;
     error.value = null;
     try {
-      entries.value = await invoke<HistoryEntry[]>("get_history");
+      const result = await invoke<HistoryEntry[]>("get_history");
+      if (requestId !== historyRequestId) return;
+      entries.value = result;
     } catch (e: unknown) {
-      error.value = String(e);
+      if (requestId === historyRequestId) error.value = String(e);
     } finally {
-      loading.value = false;
+      if (requestId === historyRequestId) loading.value = false;
     }
   }
 

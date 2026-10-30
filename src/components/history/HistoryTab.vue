@@ -291,7 +291,12 @@ function isUndoOnlyRedoTop(entry: HistoryEntry): boolean {
   );
 }
 
+// 行内撤销/重做连点会重复回放同一快照（后端按 id 幂等性有限），忙碌期直接忽略
+const entryBusy = ref<string | null>(null);
+
 async function handleEntryUndo(entryId: string) {
+  if (entryBusy.value) return;
+  entryBusy.value = entryId;
   try {
     await historyStore.undoById(entryId);
     // canUndo/canRedo 已改为 computed，无需手动同步；undo 可能摘除 agent 链接，双刷
@@ -302,10 +307,14 @@ async function handleEntryUndo(entryId: string) {
     toast.show(t("history.undo_success"), "success");
   } catch (e: unknown) {
     toast.show(String(e), "error");
+  } finally {
+    entryBusy.value = null;
   }
 }
 
 async function handleEntryRedo(entryId: string) {
+  if (entryBusy.value) return;
+  entryBusy.value = entryId;
   try {
     await historyStore.redoById(entryId);
     await Promise.all([
@@ -315,6 +324,8 @@ async function handleEntryRedo(entryId: string) {
     toast.show(t("history.redo_success"), "success");
   } catch (e: unknown) {
     toast.show(String(e), "error");
+  } finally {
+    entryBusy.value = null;
   }
 }
 
@@ -473,9 +484,10 @@ async function handleClearHistory() {
             <td class="py-2.5 text-right">
               <button
                 v-if="canUndoEntry(entry)"
-                class="px-2 py-1 text-xs rounded border cursor-pointer transition-colors hover:opacity-80 inline-flex items-center gap-1"
+                class="px-2 py-1 text-xs rounded border cursor-pointer transition-colors hover:opacity-80 disabled:opacity-45 disabled:cursor-not-allowed inline-flex items-center gap-1"
                 style="border-color: var(--c-border); color: var(--c-primary);"
                 :title="t('history.undo_entry')"
+                :disabled="entryBusy !== null"
                 @click="handleEntryUndo(entry.id)"
               >
                 <Undo2 :size="14" class="shrink-0" />
@@ -483,9 +495,10 @@ async function handleClearHistory() {
               </button>
               <button
                 v-else-if="canRedoEntry(entry)"
-                class="px-2 py-1 text-xs rounded border cursor-pointer transition-colors hover:opacity-80 inline-flex items-center gap-1"
+                class="px-2 py-1 text-xs rounded border cursor-pointer transition-colors hover:opacity-80 disabled:opacity-45 disabled:cursor-not-allowed inline-flex items-center gap-1"
                 style="border-color: var(--c-border); color: var(--c-primary);"
                 :title="t('history.redo_entry')"
+                :disabled="entryBusy !== null"
                 @click="handleEntryRedo(entry.id)"
               >
                 <Redo2 :size="14" class="shrink-0" />
@@ -496,6 +509,7 @@ async function handleClearHistory() {
                 class="px-2 py-1 text-xs rounded border cursor-not-allowed transition-colors inline-flex items-center gap-1 opacity-45"
                 style="border-color: var(--c-border); color: var(--c-text-secondary);"
                 :title="t('history.redo_entry')"
+                :disabled="entryBusy !== null"
                 @click="handleEntryRedo(entry.id)"
               >
                 <Redo2 :size="14" class="shrink-0" />

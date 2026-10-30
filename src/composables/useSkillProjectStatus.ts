@@ -7,7 +7,7 @@ import type {
   SkillSource,
 } from "../types";
 
-// v0.4 项目级六态计算（docs/v0.4 设计 §5.2）。
+// v0.4 项目级六态计算。
 // 本文件全部为纯函数、不依赖任何 store：目标列表（ProjectTarget[]）由调用方传入，
 // 与 useSkillAgentStatus.getAgentStatuses 的纯函数风格对齐，便于单测复用。
 

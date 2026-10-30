@@ -646,9 +646,28 @@ onUnmounted(() => {
       <SkeletonCard v-for="i in 4" :key="i" />
     </div>
 
-    <!-- Error -->
-    <div v-else-if="skillsStore.error" class="text-sm" style="color: var(--c-danger);">
-      {{ skillsStore.error }}
+    <!-- Error：加载失败必须给出「下一步」——只有一行红字时用户无处可去 -->
+    <div v-else-if="skillsStore.error" class="manage-empty-state" role="alert">
+      <div class="manage-empty-icon" style="background: var(--c-danger-light); color: var(--c-danger);">
+        <CircleAlert :size="28" />
+      </div>
+      <h3>{{ t("skills.load_failed") }}</h3>
+      <p style="word-break: break-all;">{{ skillsStore.error }}</p>
+      <p>{{ t("skills.load_failed_hint") }}</p>
+      <div class="manage-empty-actions">
+        <button
+          class="manage-empty-primary inline-flex items-center gap-1.5"
+          type="button"
+          :disabled="skillsStore.loading"
+          @click="skillsStore.fetchSkills()"
+        >
+          <RefreshCw :size="14" />
+          {{ t("common.retry") }}
+        </button>
+        <button class="manage-empty-secondary" type="button" @click="appStore.setActiveView('settings')">
+          {{ t("settings.title") }}
+        </button>
+      </div>
     </div>
 
     <!-- Empty -->

@@ -4,7 +4,7 @@
 
 QS-Vibe (qs-vibe-mg) — Tauri 2 桌面应用（Rust 后端 + Vue 3 / TypeScript 前端），用于通过统一技能库 `~/.vibe-skills/` 集中管理多个 AI 编码 agent 的 skills（Claude Code、Hermes、Pi Agent、OpenCode、Codex CLI、MiMo Code、共享 agents 等）。Skills 通过符号链接（symlink）挂接到各 agent 目录，并支持 git / 文件夹 / 命令 / 插件市场等多种安装来源与来源溯源（provenance）。遵循 [Agent Skills](https://agentskills.io) 开放标准。
 
-当前版本：v0.3.1（package.json）。v0.1 功能（安装/删除、预览、批量操作、撤销/重做、i18n、主题、设置、自定义 agent）已完成。
+当前版本：v0.4.0（package.json）。v0.1 功能（安装/删除、预览、批量操作、撤销/重做、i18n、主题、设置、自定义 agent）已完成；v0.4 项目级作用域已落地（copy-first 分发、上下文切换器、插件认领到项目、历史项目目标）。
 
 ## Commands
 
@@ -68,7 +68,7 @@ $env:CARGO_HOME = "D:\environment\rust\.cargo"
 
 **技术栈**：Tauri 2、serde / serde_yaml（SKILL.md 解析）、sha2（目录哈希）、uuid（历史 ID）、thiserror 风格 `VibeError`、tracing + tracing-appender（日志写入 `%LOCALAPPDATA%/qs-vibe-mg/logs/app.log`，不进仓库）、dirs。
 
-**命令注册（`lib.rs`）**：40 个 `#[tauri::command]`，分 5 个模块（`invoke_handler!` 中注册；历史遗留的冗余命令——`install_skill`、镜像同步四命令、`add_custom_agent`、`undo`/`redo`、`batch_link`/`batch_unlink`、`remove_project_copy` 命令壳、`detect_issues`——已于过度设计清理中删除，只留实际有调用方的实现）。`init_logger()` 用按天滚动的文件日志。
+**命令注册（`lib.rs`）**：41 个 `#[tauri::command]`，分 5 个模块（`invoke_handler!` 中注册；历史遗留的冗余命令——`install_skill`、镜像同步四命令、`add_custom_agent`、`undo`/`redo`、`batch_link`/`batch_unlink`、`remove_project_copy` 命令壳、`detect_issues`——已于过度设计清理中删除，只留实际有调用方的实现）。`init_logger()` 用按天滚动的文件日志。
 
 **命令模块（`commands/`）**
 - `skills.rs`：
@@ -138,6 +138,9 @@ $env:CARGO_HOME = "D:\environment\rust\.cargo"
 - **市场批量更新按溯源派发**：`update_plugin_skills_from_marketplace` 以 `list_plugin_skills_sync()`（即插件页口径，`/cache/{marketplace}/` 路径段命中）枚举已认领行，再按该行库内技能的溯源 method 派发：marketplace → `update_plugin_skill`（从缓存复制），其余（git/命令）→ `apply_skill_update`（不传 force）。旧实现仅挑 method==marketplace 的项，导致从 monorepo git 源引用安装的技能（如 java-thread-audit）被静默跳过，点完仍显示「有更新」。
 - **`skills` 下可再分功能组**（实机：`mattpocock-skills/1.2.0/skills/engineering/code-review`）：扫描递归，`resolve_current_plugin_skill_path` 重解析活跃版本时必须保留 skills 之后的整段相对子路径，否则「扫描说存在、认领说不存在」；同理版本名也不能按固定层数上溯（用 `plugin_version_dir_name`）。
 - **SkillSource 插件身份字段**：marketplace 来源携带 `plugin_vendor`（claude/codex）/`plugin_marketplace`/`plugin_name`/`plugin_version`，供前端按真实插件分组与版本展示。
+- **更新前的版本方向门控（P0）**：插件缓存是唯一内容源，且只在插件**版本号变化**时被官方重建。因此 `check_plugin_update` 与 `update_plugin_skill` 先用「缓存版本目录版本 vs 库内 `SkillOrigin.version`」判定：缓存版本更低 → 判为降级并跳过；版本相同但内容不同 → 判为「方向不明」，既不报「有更新」（`available=false`）也在清空库内内容前中止更新（`error` 字段带原因 + 可复制的官方 CLI 重建命令，见 `plugin_cache_rebuild_hint`）。版本号相同的脏值（如 `version: "skills"`）由 `recorded_plugin_version` 过滤，不参与比较。改动这里的语义前先看 `update_plugin_skills_from_marketplace_sync` 的注释：把 `available` 改回「缓存陈旧即 true」会复活「显示有更新、点更新 0 条」的旧坑。
+- **缓存陈旧时的更新出路（v0.4.0）**：缓存只在插件版本号变化时被重建，因此「市场已更新但版本号未变」时缓存永远停在旧内容——这种僵局不能靠官方 CLI 重建缓存解开。故引入**市场克隆**作为第三个内容源：`marketplace_clone_root` 定位 `{CLAUDE_CONFIG_DIR|~/.claude}/plugins/marketplaces/{marketplace}`（优先 `known_marketplaces.json` 的 `installLocation`，Codex 侧用 `CODEX_HOME`）；`check_plugin_update` 在「库内 == 克隆」时不报更新、克隆与库内不同则报有更新；`update_plugin_skill` 在缓存门控拦截时**回退为从克隆复制**（`origin.source_path` 保持 `/cache/{marketplace}/{plugin}/…` 形态供身份解析，只刷新 version），克隆也不存在才报错。配套命令 `sync_plugin_marketplace`（前端插件页市场组头「同步市场」+ 阻断提示条「先同步市场」）对克隆执行 `git pull --ff-only --no-rebase`，拉完重跑该市场检测。
+- **哈希忽略 `__pycache__`**：Python 字节码缓存是运行时产物，会造成「有更新」误报与项目「副本已漂移」误报，故 `utils/hash.rs` 的忽略名单在 `.git`/`.vibe-origin*` 之外一并忽略 `__pycache__`（非源码内容不参与哈希；项目漂移判定因此更稳）。
 - 官方文档参考：[Claude Code Plugins](https://code.claude.com/docs/en/plugins-reference)、[Codex Plugins](https://developers.openai.com/codex/plugins)。插件缓存定位为**只读镜像**——本工具只做哈希对比提示，不代写其状态文件。
 
 ## Conventions
@@ -153,16 +156,7 @@ $env:CARGO_HOME = "D:\environment\rust\.cargo"
 
 ## Version Roadmap
 
-- **v0.4**（Current dev）：项目级 Skill 管理与同步（项目作用域 copy-first、上下文切换器、插件认领到项目、历史项目目标；项目子目录按启用 agent 派生）——设计见 `docs/v0.4/01-project-scope-skills-design.md`。
+- **v0.4**（Current, package.json 0.4.0）：项目级 Skill 管理与同步（项目作用域 copy-first、上下文切换器、插件认领到项目、历史项目目标；项目子目录按启用 agent 派生）；插件市场更新在缓存陈旧时回退到市场克隆（`sync_plugin_marketplace`）。
 - **v0.1**（Full）：安装/删除、预览、批量操作、撤销/重做、i18n、主题、设置、自定义 agent —— 已完成。
 - **v0.2**（Full）：来源溯源（git/命令/插件市场）、更新检测与自动更新、异常检测与一键修复、Plugin Skills 分组 —— 已完成。
-- **v0.3**（Current）：package.json 0.3.1。
-
-## Documentation Index
-
-- `docs/README.md` —— 文档枢纽
-- `docs/01-dev-environment.md` —— 环境搭建
-- `docs/02-modules.md` —— 模块路线图
-- `docs/03-requirements.md` —— v0.1 需求清单（R01-R21）
-- `docs/v0.4/01-project-scope-skills-design.md` —— v0.4 项目级 Skill 设计（v1.3 + 实现偏离记录）
-- `docs/v0.1/01-plan.md`、`docs/v0.0/01-plan.md` —— 各版本计划
+- **v0.3**（Full）：package.json 0.3.1。

@@ -46,6 +46,17 @@ export interface SkillUpdateCheck {
   error?: string;
 }
 
+/** 市场克隆（官方 CLI 维护的 git 副本）同步结果，一个市场 × 一个厂商一条 */
+export interface PluginMarketplaceSync {
+  marketplace: string;
+  vendor: string;
+  path?: string;
+  updated: boolean;
+  before_commit?: string;
+  after_commit?: string;
+  message: string;
+}
+
 export interface Skill {
   id: string;
   name: string;
@@ -213,7 +224,7 @@ export type SyncTarget =
   | { kind: "agent"; agent_id: string };
 
 /**
- * 六态模型的状态枚举（docs/v0.4 设计 §5.2）。
+ * 六态模型的状态枚举。
  * `unknown` 表示库与该项目位置都没有该技能来源，调用方应过滤掉不渲染。
  */
 export type ProjectState =

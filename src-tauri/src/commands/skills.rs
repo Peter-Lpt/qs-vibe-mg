@@ -1040,6 +1040,182 @@ fn is_version_like_name(name: &str) -> bool {
     name.len() >= 8 && name.chars().all(|c| c.is_ascii_hexdigit())
 }
 
+/// 读取插件缓存「当前活跃版本」的内容版本号：
+/// {m}/{p}/{version}/.claude-plugin/plugin.json 的 version 字段。
+///
+/// 官方文档：缓存副本只在插件计算版本变化（plugin.json 的 version 字符串变化）时
+/// 重建，版本号不变时 Claude 不会下发新内容（实机：zentao-bug-analyze 的 1.3.0
+/// 目录仍停在旧内容，而市场克隆已是新内容）。因此它也是判断更新方向的唯一权威——
+/// marketplace.json 条目的 version 会与 plugin.json 冲突且官方以 plugin.json 为准。
+/// Codex 与部分旧缓存无 plugin.json → 退回版本目录名（语义为「装了哪个版本」）；
+/// 旧布局（无版本目录）没有可读版本段 → None。
+fn plugin_cache_version(skill_dir: &Path) -> Option<String> {
+    let skills_dir = skill_dir
+        .ancestors()
+        .find(|a| a.file_name().map(|n| n == "skills").unwrap_or(false))?;
+    let version_dir = skills_dir.parent()?;
+    if !is_plugin_version_dir(version_dir) {
+        return None;
+    }
+    read_plugin_json_version(version_dir).or_else(|| {
+        version_dir
+            .file_name()
+            .map(|n| n.to_string_lossy().to_string())
+    })
+}
+
+fn read_plugin_json_version(version_dir: &Path) -> Option<String> {
+    let raw = fs::read_to_string(version_dir.join(".claude-plugin").join("plugin.json")).ok()?;
+    let parsed: serde_json::Value = serde_json::from_str(&raw).ok()?;
+    parsed
+        .get("version")
+        .and_then(|value| value.as_str())
+        .map(|value| value.trim().to_string())
+        .filter(|value| !value.is_empty())
+}
+
+/// 库内溯源记录的可比版本号。
+/// 存量脏值（旧版 nth(2) 上溯 bug 写入的 "skills"、空串）与文本版本名
+/// （local/latest/unknown）在此被过滤为「无基线」，不参与方向判定。
+fn recorded_plugin_version(origin: &crate::models::origin::SkillOrigin) -> Option<String> {
+    origin
+        .version
+        .as_deref()
+        .map(str::trim)
+        .filter(|value| !value.is_empty() && is_version_like_name(value))
+        .map(|value| value.to_string())
+}
+
+/// 方向可判定的版本比较。
+/// `compare_version_strings` 是「挑最高版本」用的全序（文本版本按字典序兜底），
+/// 而方向判定必须承认「不可比」：Codex 的 local/latest、存量脏值（"skills"）、
+/// 预发布后缀都拿不到可靠方向 → 返回 None，调用方沿用既有「哈希不同即有更新」
+/// 行为（宁可不拦，也不误判成降级把用户挡死）。
+/// 数字段比较语义全部复用 `compare_version_strings`（"0.10.0" > "0.9.0"）。
+fn compare_plugin_versions(left: &str, right: &str) -> Option<std::cmp::Ordering> {
+    fn normalize(version: &str) -> Option<&str> {
+        let trimmed = version.trim().trim_start_matches(['v', 'V']);
+        let numeric = !trimmed.is_empty()
+            && trimmed
+                .split(['.', '-', '_'])
+                .all(|seg| !seg.is_empty() && seg.chars().all(|c| c.is_ascii_digit()));
+        if numeric {
+            Some(trimmed)
+        } else {
+            None
+        }
+    }
+
+    Some(compare_version_strings(normalize(left)?, normalize(right)?))
+}
+
+/// 插件缓存未重建时的修复路径提示（纯文字引导：本工具不代执行官方 CLI，也不写
+/// Claude/Codex 的状态文件）。
+/// 命令按本机 CLI `--help` 校验：`claude plugin marketplace update <m>` +
+/// `claude plugin update <p>`；`codex plugin marketplace upgrade [<m>]` +
+/// `codex plugin add <p>@<m>`。
+fn plugin_cache_rebuild_hint() -> &'static str {
+    "修复：重建插件缓存 —— Claude 执行 claude plugin marketplace update <市场名> 再 claude plugin update <插件名>；Codex 执行 codex plugin marketplace upgrade <市场名> 再 codex plugin add <插件名>@<市场名>"
+}
+
+/// 纯名段校验（市场名/插件名来自路径段或命令参数，拼路径前必须挡住 `..` 与分隔符）
+fn is_plain_plugin_name(name: &str) -> bool {
+    !name.is_empty()
+        && !name.contains("..")
+        && !name.contains('/')
+        && !name.contains('\\')
+}
+
+/// 官方 CLI 维护的插件市场克隆根目录（`plugins/marketplaces/{市场}`，是个 git 仓库）。
+///
+/// 结构：`{clone}/plugins/{plugin}/skills/{rel}` 与
+/// `{clone}/plugins/{plugin}/.claude-plugin/plugin.json`。
+///
+/// 存在的理由：缓存副本只在插件**版本号变化**时重建，版本号没变而市场内容已更新时，
+/// 缓存会长期停在旧内容（实机 zentao-bug-analyze 的 1.3.0）。克隆是 `git pull` 的真值，
+/// 从克隆更新才是用户真正想要的新内容。
+fn marketplace_clone_root(vendor: &str, marketplace: &str) -> Option<PathBuf> {
+    if !is_plain_plugin_name(marketplace) {
+        return None;
+    }
+    let home = match vendor {
+        "codex" => std::env::var_os("CODEX_HOME")
+            .map(PathBuf::from)
+            .or_else(|| dirs::home_dir().map(|h| h.join(".codex")))?,
+        _ => std::env::var_os("CLAUDE_CONFIG_DIR")
+            .map(PathBuf::from)
+            .or_else(|| dirs::home_dir().map(|h| h.join(".claude")))?,
+    };
+    // 官方注册表的 installLocation 优先：市场可能被克隆到任意位置
+    if let Ok(raw) = fs::read_to_string(home.join("plugins").join("known_marketplaces.json")) {
+        if let Ok(parsed) = serde_json::from_str::<serde_json::Value>(&raw) {
+            if let Some(location) = parsed
+                .get(marketplace)
+                .and_then(|entry| entry.get("installLocation"))
+                .and_then(|value| value.as_str())
+            {
+                let path = PathBuf::from(location);
+                if path.is_dir() {
+                    return Some(path);
+                }
+            }
+        }
+    }
+    let fallback = home.join("plugins").join("marketplaces").join(marketplace);
+    fallback.is_dir().then_some(fallback)
+}
+
+/// 从库内溯源路径反解插件身份：`{...}/cache/{marketplace}/{plugin}/[{version}/]skills/{rel}`。
+struct PluginOriginParts {
+    vendor: &'static str,
+    marketplace: String,
+    plugin: String,
+    /// skills 段之后的相对子路径，保留分组层（如 `engineering/code-review`）
+    rel_in_skills: String,
+}
+
+fn plugin_origin_parts(source_path: &Path) -> Option<PluginOriginParts> {
+    let normalized = source_path.to_string_lossy().replace('\\', "/");
+    let segments: Vec<&str> = normalized.split('/').filter(|s| !s.is_empty()).collect();
+    let cache_idx = segments.iter().position(|segment| *segment == "cache")?;
+    let marketplace = *segments.get(cache_idx + 1)?;
+    let plugin = *segments.get(cache_idx + 2)?;
+    let skills_idx = segments.iter().rposition(|segment| *segment == "skills")?;
+    if skills_idx <= cache_idx + 2 || skills_idx + 1 >= segments.len() {
+        return None;
+    }
+    if !is_plain_plugin_name(marketplace) || !is_plain_plugin_name(plugin) {
+        return None;
+    }
+    Some(PluginOriginParts {
+        vendor: if normalized.contains("/.codex/") {
+            "codex"
+        } else {
+            "claude"
+        },
+        marketplace: marketplace.to_string(),
+        plugin: plugin.to_string(),
+        rel_in_skills: segments[skills_idx + 1..].join("/"),
+    })
+}
+
+/// 市场克隆中与该技能对应的目录 + 克隆内插件版本号（`plugin.json`，缺失则 None）。
+/// 克隆不存在（未安装市场 / Codex 未提供克隆）时返回 None —— 调用方保留原有缓存语义。
+fn plugin_clone_skill(source_path: &Path) -> Option<(PathBuf, Option<String>)> {
+    let parts = plugin_origin_parts(source_path)?;
+    let clone_root = marketplace_clone_root(parts.vendor, &parts.marketplace)?;
+    let plugin_root = clone_root.join("plugins").join(&parts.plugin);
+    let mut skill_dir = plugin_root.join("skills");
+    for segment in parts.rel_in_skills.split('/') {
+        skill_dir = skill_dir.join(segment);
+    }
+    if !skill_dir.join("SKILL.md").exists() {
+        return None;
+    }
+    let version = read_plugin_json_version(&plugin_root);
+    Some((skill_dir, version))
+}
+
 /// 从 origin 记录的来源路径解析出当前活跃的插件 skill 路径。
 ///
 /// 插件更新后版本目录会变化（Claude 旧版本会被打上 .orphaned_at 后清理，
@@ -1189,7 +1365,84 @@ fn check_plugin_update(
         String::new()
     };
 
-    let available = !plugin_hash.is_empty() && !library_hash.is_empty() && plugin_hash != library_hash;
+    let hash_differs = !plugin_hash.is_empty() && !library_hash.is_empty() && plugin_hash != library_hash;
+
+    // P0：内容哈希不等只是必要条件，还必须有版本方向。
+    // 插件缓存副本只在插件版本号变化时重建（官方文档 + 实机），版本号没变时 Claude
+    // 自己也不会刷新该缓存，此处的「内容不同」只说明库内内容另有出处（人工同步、
+    // 更早的缓存、或已按市场源更新过）。报「有更新」会引导用户点更新，而更新是
+    // 清空后从缓存复制 —— 等于把更新的库内容降级覆盖（实机 zentao-bug-analyze）。
+    let cache_version = plugin_cache_version(&plugin_dir);
+    let library_version = recorded_plugin_version(origin);
+    // 市场克隆（git 真值）：缓存因版本号未变而不重建时，克隆里才有新内容。
+    // 判定顺序：库内已与克隆一致 → 无更新（缓存陈旧不算更新）；缓存版本更新 → 听缓存的；
+    // 否则克隆与库内不同 → 有更新（更新走 update_plugin_skill 的克隆回退）。
+    let clone = plugin_clone_skill(Path::new(source_path));
+    let clone_hash = clone
+        .as_ref()
+        .map(|(dir, _)| crate::utils::hash::dir_hash(dir))
+        .filter(|hash| !hash.is_empty());
+    let library_matches_clone = clone_hash
+        .as_deref()
+        .is_some_and(|hash| !library_hash.is_empty() && hash == library_hash);
+    let cache_is_newer = match (cache_version.as_deref(), library_version.as_deref()) {
+        (Some(cache), Some(library)) => {
+            compare_plugin_versions(cache, library) == Some(std::cmp::Ordering::Greater)
+        }
+        _ => false,
+    };
+    let (available, error) = if !hash_differs {
+        (false, None)
+    } else if library_matches_clone && !cache_is_newer {
+        (false, None)
+    } else if cache_is_newer {
+        (true, None)
+    } else if let Some((_, clone_version)) = clone.as_ref() {
+        match (clone_version.as_deref(), library_version.as_deref()) {
+            (Some(clone_v), Some(library_v))
+                if compare_plugin_versions(clone_v, library_v)
+                    == Some(std::cmp::Ordering::Less) =>
+            {
+                (
+                    false,
+                    Some(format!(
+                        "市场克隆版本 {} 低于库内记录版本 {}，按克隆更新会造成降级，已跳过（未改动库内内容）。{}",
+                        clone_v,
+                        library_v,
+                        plugin_cache_rebuild_hint()
+                    )),
+                )
+            }
+            _ => (true, None),
+        }
+    } else {
+        match (cache_version.as_deref(), library_version.as_deref()) {
+            (Some(cache), Some(library)) => match compare_plugin_versions(cache, library) {
+                // 缓存版本更旧：以缓存覆盖库是降级
+                Some(std::cmp::Ordering::Less) => (
+                    false,
+                    Some(format!(
+                        "插件缓存版本 {} 低于库内记录版本 {}，按缓存更新会造成降级，已跳过（未改动库内内容）。{}",
+                        cache,
+                        library,
+                        plugin_cache_rebuild_hint()
+                    )),
+                ),
+                // 版本号未变：官方更新也不会重建该缓存，内容差异无法判方向
+                Some(std::cmp::Ordering::Equal) => (
+                    false,
+                    Some(format!(
+                        "插件版本号未变更（{}），插件缓存不会重建：库内内容与缓存不一致且新旧方向不明，已不判定为「有更新」以免用旧缓存覆盖库内内容。{}",
+                        cache,
+                        plugin_cache_rebuild_hint()
+                    )),
+                ),
+                _ => (true, None),
+            },
+            // 无基线/不可比：沿用既有行为（哈希不同即有更新）
+            _ => (true, None),
+        }
+    };
 
     Ok(SkillUpdateCheck {
         skill_id: skill_id.to_string(),
@@ -1198,7 +1451,7 @@ fn check_plugin_update(
         current_commit: if library_hash.is_empty() { None } else { Some(library_hash) },
         remote_commit: if plugin_hash.is_empty() { None } else { Some(plugin_hash) },
         checked_at,
-        error: None,
+        error,
     })
 }
 
@@ -1218,8 +1471,79 @@ fn update_plugin_skill(
     };
 
     // 重新解析活跃版本：多版本缓存下记录的路径可能已被清理或被新版本取代
-    let resolved_source = resolve_current_plugin_skill_path(Path::new(&recorded_path))
+    let cache_source = resolve_current_plugin_skill_path(Path::new(&recorded_path))
         .map_err(VibeError::Path)?;
+
+    // P0 护栏：缓存副本只在插件版本号变化时重建，因此「缓存版本不高于库内记录版本」
+    // 时以缓存覆盖库 = 降级（实机 zentao-bug-analyze：库内已是市场源的新内容，缓存
+    // 停在 1.3.0 旧内容，更新会把新 SKILL.md 与 references/ 抹掉）。
+    // 必须在本目录被清空之前拦截 —— 一旦清空就无可挽回。
+    let cache_version = plugin_cache_version(&cache_source);
+    let library_version = recorded_plugin_version(origin);
+    let library_hash = if skill_path.exists() {
+        crate::utils::hash::dir_hash(skill_path)
+    } else {
+        String::new()
+    };
+    let cache_hash = crate::utils::hash::dir_hash(&cache_source);
+    let blocked_reason: Option<String> =
+        if let (Some(cache), Some(library)) = (cache_version.as_deref(), library_version.as_deref()) {
+            match compare_plugin_versions(cache, library) {
+                Some(std::cmp::Ordering::Less) => Some(format!(
+                    "插件缓存版本 {} 低于库内记录版本 {}，按缓存更新会造成降级",
+                    cache, library
+                )),
+                // 版本号未变 → 官方更新也不会刷新该缓存。两侧内容一致时更新是幂等的
+                // 空操作，仍可执行；内容不一致说明缓存停在旧内容 → 交由市场克隆回退。
+                Some(std::cmp::Ordering::Equal)
+                    if !library_hash.is_empty() && library_hash != cache_hash =>
+                {
+                    Some(format!(
+                        "插件版本号未变更（{}），插件缓存不会重建：库内内容与缓存不一致且方向不明",
+                        cache
+                    ))
+                }
+                _ => None,
+            }
+        } else {
+            None
+        };
+
+    // 回退：市场克隆（官方 CLI 维护的市场 git 副本）。缓存因版本号未变而不重建时，
+    // 克隆 `git pull` 后才是市场最新内容，从克隆复制既满足「方向正确」也能真正升级。
+    let clone = plugin_clone_skill(Path::new(&recorded_path));
+    let mut clone_version: Option<String> = None;
+    let mut from_clone = false;
+    let resolved_source = match blocked_reason {
+        None => cache_source,
+        Some(reason) => match clone {
+            Some((clone_dir, version)) => {
+                let clone_hash = crate::utils::hash::dir_hash(&clone_dir);
+                if clone_hash.is_empty() || clone_hash == library_hash {
+                    // 克隆与库内一致 → 已经是最新内容，幂等返回（不清空、不复制）
+                    origin.last_checked_at = Some(datetime::chrono_now());
+                    write_skill_origin(skill_path, origin)?;
+                    return Ok(());
+                }
+                warn!(
+                    skill = %skill_id,
+                    reason = %reason,
+                    clone = %clone_dir.display(),
+                    "Plugin cache blocked the update; falling back to marketplace clone"
+                );
+                clone_version = version;
+                from_clone = true;
+                clone_dir
+            }
+            None => {
+                return Err(VibeError::Path(format!(
+                    "{}，已中止（库内内容未改动）；且未找到市场克隆副本可用于更新。{}",
+                    reason,
+                    plugin_cache_rebuild_hint()
+                )));
+            }
+        },
+    };
 
     // 清空中心库内容并复制最新文件
     if vibe_fs::is_link(skill_path) {
@@ -1230,9 +1554,18 @@ fn update_plugin_skill(
 
     copy_skill_dir_all(&resolved_source, skill_path)?;
 
-    // 刷新溯源：指向实际使用的版本目录
-    origin.source_path = Some(resolved_source.to_string_lossy().to_string());
-    origin.version = plugin_version_dir_name(&resolved_source).or_else(|| origin.version.clone());
+    if from_clone {
+        // source_path 仍保持缓存形态（身份解析依赖 cache/{marketplace}/{plugin} 段），
+        // 只把版本号刷新为克隆内插件版本，让方向判定继续可用。
+        if clone_version.is_some() {
+            origin.version = clone_version;
+        }
+    } else {
+        // 刷新溯源：指向实际使用的版本目录
+        origin.source_path = Some(resolved_source.to_string_lossy().to_string());
+        origin.version =
+            plugin_version_dir_name(&resolved_source).or_else(|| origin.version.clone());
+    }
     origin.last_checked_at = Some(datetime::chrono_now());
     write_skill_origin(skill_path, origin)?;
 
@@ -1330,6 +1663,78 @@ fn update_plugin_skills_from_marketplace_sync(marketplace: String) -> Result<Vec
     }
 
     Ok(updated_ids)
+}
+
+/// 单个厂商的市场克隆同步结果（前端 toast / 明细用）
+#[derive(Debug, Clone, serde::Serialize)]
+pub struct PluginMarketplaceSync {
+    pub marketplace: String,
+    pub vendor: String,
+    pub path: Option<String>,
+    pub updated: bool,
+    pub before_commit: Option<String>,
+    pub after_commit: Option<String>,
+    pub message: String,
+}
+
+/// 同步插件市场克隆：对本地克隆执行 `git pull --ff-only --no-rebase`。
+///
+/// 存在的理由：官方缓存只在插件版本号变化时重建（版本号不变 = 缓存永不刷新），
+/// 市场克隆才是能自主拉新的内容来源。用户「同步市场」→ 拉取克隆 → 再从克隆更新。
+#[tauri::command]
+pub async fn sync_plugin_marketplace(
+    marketplace: String,
+) -> Result<Vec<PluginMarketplaceSync>, VibeError> {
+    tauri::async_runtime::spawn_blocking(move || sync_plugin_marketplace_sync(marketplace))
+        .await
+        .map_err(|error| VibeError::Path(format!("sync_plugin_marketplace task failed: {}", error)))?
+}
+
+fn sync_plugin_marketplace_sync(
+    marketplace: String,
+) -> Result<Vec<PluginMarketplaceSync>, VibeError> {
+    if !is_plain_plugin_name(&marketplace) {
+        return Err(VibeError::Path(
+            "sync_plugin_marketplace 仅接受纯市场名".to_string(),
+        ));
+    }
+    let mut results = Vec::new();
+    for vendor in ["claude", "codex"] {
+        let Some(root) = marketplace_clone_root(vendor, &marketplace) else {
+            continue;
+        };
+        let before_commit = git_output(&root, &["rev-parse", "--short", "HEAD"]);
+        let pull = git_pull_ff_only(&root);
+        let after_commit = git_output(&root, &["rev-parse", "--short", "HEAD"]);
+        let (updated, message) = match pull {
+            Ok(()) if before_commit == after_commit => (false, "已是最新".to_string()),
+            Ok(()) => (
+                true,
+                format!(
+                    "已更新 {} → {}",
+                    before_commit.clone().unwrap_or_default(),
+                    after_commit.clone().unwrap_or_default()
+                ),
+            ),
+            Err(error) => (false, format!("拉取失败：{}", error)),
+        };
+        results.push(PluginMarketplaceSync {
+            marketplace: marketplace.clone(),
+            vendor: vendor.to_string(),
+            path: Some(root.to_string_lossy().to_string()),
+            updated,
+            before_commit,
+            after_commit,
+            message,
+        });
+    }
+    if results.is_empty() {
+        return Err(VibeError::Path(format!(
+            "未找到市场「{}」的本地克隆（Claude: ~/.claude/plugins/marketplaces/{}）",
+            marketplace, marketplace
+        )));
+    }
+    Ok(results)
 }
 
 #[tauri::command]
@@ -4325,6 +4730,329 @@ mod tests {
         assert_eq!(plugin_version_dir_name(&flat).as_deref(), Some("2.0.0"));
         assert_eq!(plugin_version_dir_name(&legacy), None);
         let _ = fs::remove_dir_all(&root);
+    }
+
+    /// P0 检测/护栏用例共用的环境：插件缓存（FakeClaudeCache）+ 库沙箱。
+    /// Sandbox 内部已持全局 env_lock，故用例内不能再次 env_lock()；
+    /// CLAUDE_CONFIG_DIR 由本结构自行还原。
+    struct PluginUpdateFixture {
+        cache: FakeClaudeCache,
+        sandbox: crate::utils::test_env::Sandbox,
+        prev_claude: Option<std::ffi::OsString>,
+    }
+
+    impl PluginUpdateFixture {
+        fn new() -> Self {
+            let sandbox = crate::utils::test_env::Sandbox::new(&[]);
+            let cache = FakeClaudeCache::new();
+            let prev_claude = std::env::var_os("CLAUDE_CONFIG_DIR");
+            std::env::set_var("CLAUDE_CONFIG_DIR", &cache.root);
+            Self {
+                cache,
+                sandbox,
+                prev_claude,
+            }
+        }
+
+        /// 缓存活跃版本（1.0.0，FakeClaudeCache 的 installPath）中的技能目录
+        fn cached_skill(&self) -> PathBuf {
+            self.cache
+                .wps_docs_root()
+                .join("1.0.0")
+                .join("skills")
+                .join("custom-wps365-doc")
+        }
+
+        /// 写入库内技能内容（与缓存内容不同 → 哈希不等）
+        fn write_library(&self, body: &str) -> PathBuf {
+            crate::utils::test_env::make_skill(&self.sandbox.vibe_dir, "custom-wps365-doc", body)
+        }
+
+        /// 库内溯源：marketplace 来源，source_path 指向缓存活跃版本
+        fn origin(&self, version: Option<&str>) -> crate::models::origin::SkillOrigin {
+            let cached = self.cached_skill();
+            let mut origin = crate::utils::origin::build_install_origin(&cached);
+            origin.method = SOURCE_METHOD_MARKETPLACE.to_string();
+            origin.source_path = Some(cached.to_string_lossy().to_string());
+            origin.version = version.map(|value| value.to_string());
+            origin
+        }
+
+        /// 新增一个带 plugin.json 版本号的缓存版本目录，返回其技能目录
+        fn add_cache_version(&self, version: &str, body: &str) -> PathBuf {
+            let version_dir = self.cache.wps_docs_root().join(version);
+            fs::create_dir_all(version_dir.join(".claude-plugin")).unwrap();
+            fs::write(
+                version_dir.join(".claude-plugin").join("plugin.json"),
+                format!(r#"{{"name":"wps-docs","version":"{}"}}"#, version),
+            )
+            .unwrap();
+            let skill = version_dir.join("skills").join("custom-wps365-doc");
+            fs::create_dir_all(&skill).unwrap();
+            fs::write(
+                skill.join("SKILL.md"),
+                format!(
+                    "---\nname: custom-wps365-doc\ndescription: {}\n---\n",
+                    body
+                ),
+            )
+            .unwrap();
+            skill
+        }
+
+        /// 伪造官方 CLI 维护的市场克隆（git 副本）：
+        /// {root}/plugins/marketplaces/r-d-center/plugins/wps-docs/...
+        fn add_clone_skill(&self, version: &str, body: &str) -> PathBuf {
+            let plugin_root = self
+                .cache
+                .root
+                .join("plugins")
+                .join("marketplaces")
+                .join("r-d-center")
+                .join("plugins")
+                .join("wps-docs");
+            fs::create_dir_all(plugin_root.join(".claude-plugin")).unwrap();
+            fs::write(
+                plugin_root.join(".claude-plugin").join("plugin.json"),
+                format!(r#"{{"name":"wps-docs","version":"{}"}}"#, version),
+            )
+            .unwrap();
+            let skill = plugin_root.join("skills").join("custom-wps365-doc");
+            fs::create_dir_all(&skill).unwrap();
+            fs::write(
+                skill.join("SKILL.md"),
+                format!(
+                    "---\nname: custom-wps365-doc\ndescription: {}\n---\n",
+                    body
+                ),
+            )
+            .unwrap();
+            skill
+        }
+
+        /// 改写官方 installed_plugins.json，把活跃版本指向指定版本目录
+        fn point_installed_plugin_at(&self, version: &str) {
+            let install_path = self
+                .cache
+                .wps_docs_root()
+                .join(version)
+                .to_string_lossy()
+                .replace('\\', "/");
+            fs::write(
+                self.cache
+                    .root
+                    .join("plugins")
+                    .join("installed_plugins.json"),
+                format!(
+                    r#"{{"version":2,"plugins":{{"wps-docs@r-d-center":[{{"scope":"user","installPath":"{}","version":"{}"}}]}}}}"#,
+                    install_path, version
+                ),
+            )
+            .unwrap();
+        }
+    }
+
+    impl Drop for PluginUpdateFixture {
+        fn drop(&mut self) {
+            match &self.prev_claude {
+                Some(value) => std::env::set_var("CLAUDE_CONFIG_DIR", value),
+                None => std::env::remove_var("CLAUDE_CONFIG_DIR"),
+            }
+        }
+    }
+
+    #[test]
+    fn compare_plugin_versions_only_handles_numeric_versions() {
+        use std::cmp::Ordering;
+        assert_eq!(
+            compare_plugin_versions("1.2.0", "1.10.0"),
+            Some(Ordering::Less)
+        );
+        assert_eq!(
+            compare_plugin_versions("1.10.0", "1.2.0"),
+            Some(Ordering::Greater)
+        );
+        assert_eq!(
+            compare_plugin_versions("v1.2.0", "1.2.0"),
+            Some(Ordering::Equal)
+        );
+        assert_eq!(
+            compare_plugin_versions("26.812.11052", "26.812.11052"),
+            Some(Ordering::Equal)
+        );
+        // 段数不同沿用既有比较器语义（"1.0" < "1.0.0"）：方向为 Less 时按降级拦截，保守但安全
+        assert_eq!(compare_plugin_versions("1.0", "1.0.0"), Some(Ordering::Less));
+        // 文本版本名、存量脏值、预发布后缀一律不可比 → None（沿用旧行为，不误判方向）
+        assert_eq!(compare_plugin_versions("local", "1.0.0"), None);
+        assert_eq!(compare_plugin_versions("skills", "1.0.0"), None);
+        assert_eq!(compare_plugin_versions("1.0.0-beta", "1.0.0"), None);
+    }
+
+    #[test]
+    fn check_plugin_update_flags_same_version_content_change() {
+        // P0 回归（实机 zentao-bug-analyze）：插件版本号未变 → Claude 自己也不会刷新
+        // 该缓存；此时「库内内容 ≠ 缓存内容」不是「有更新」，报有更新会引导用户点更新，
+        // 而更新是清空后从缓存复制 = 把库内容降级覆盖。
+        let fixture = PluginUpdateFixture::new();
+        fixture.write_library("library-newer-than-cache");
+
+        let origin = fixture.origin(Some("1.0.0"));
+        let check = check_plugin_update("custom-wps365-doc", &origin, "now".to_string()).unwrap();
+
+        assert!(!check.available, "同版本内容差异不应报「有更新」");
+        let error = check.error.unwrap_or_default();
+        assert!(
+            error.contains("版本号未变更"),
+            "应给出不算更新的原因：{}",
+            error
+        );
+    }
+
+    #[test]
+    fn check_plugin_update_available_when_cache_version_bumped() {
+        // 正常更新路径不得被 P0 门控破坏：上游 bump 版本号 → 缓存重建为新版本 → 有更新
+        let fixture = PluginUpdateFixture::new();
+        fixture.write_library("old-library-content");
+        fixture.add_cache_version("1.1.0", "newer-content");
+        fixture.point_installed_plugin_at("1.1.0");
+
+        let origin = fixture.origin(Some("1.0.0"));
+        let check = check_plugin_update("custom-wps365-doc", &origin, "now".to_string()).unwrap();
+
+        assert!(check.available, "版本号前进应报有更新");
+        assert!(check.error.is_none());
+    }
+
+    #[test]
+    fn check_plugin_update_keeps_hash_behavior_without_version_baseline() {
+        // 无基线（脏值 "skills" —— 旧 nth(2) 上溯 bug 的存量数据、或 version 缺失）不参与
+        // 方向判定，沿用「哈希不同即有更新」，避免静默吞掉真更新。
+        let fixture = PluginUpdateFixture::new();
+        fixture.write_library("library-content");
+
+        for dirty in [Some("skills"), None] {
+            let origin = fixture.origin(dirty);
+            let check =
+                check_plugin_update("custom-wps365-doc", &origin, "now".to_string()).unwrap();
+            assert!(
+                check.available,
+                "无基线时仍应按哈希报更新（version={:?}）",
+                dirty
+            );
+            assert!(check.error.is_none());
+        }
+    }
+
+    #[test]
+    fn check_plugin_update_uses_marketplace_clone_when_cache_is_stale() {
+        // 实机 zentao-bug-analyze：插件版本号没变 → 官方缓存永不重建（停在旧内容），
+        // 而市场克隆 `git pull` 后已是新内容。此时必须判「有更新」，否则用户永远升不上去。
+        let fixture = PluginUpdateFixture::new();
+        fixture.write_library("library-old");
+        fixture.add_clone_skill("1.0.0", "clone-new");
+
+        let origin = fixture.origin(Some("1.0.0"));
+        let check = check_plugin_update("custom-wps365-doc", &origin, "now".to_string()).unwrap();
+
+        assert!(
+            check.available,
+            "克隆内容与库内不同应判有更新：{:?}",
+            check.error
+        );
+        assert!(check.error.is_none());
+    }
+
+    #[test]
+    fn check_plugin_update_stays_quiet_when_library_matches_clone() {
+        // 库内已是克隆内容（先前从克隆更新过），缓存陈旧不构成「有更新」
+        let fixture = PluginUpdateFixture::new();
+        fixture.write_library("clone-new");
+        fixture.add_clone_skill("1.0.0", "clone-new");
+
+        let origin = fixture.origin(Some("1.0.0"));
+        let check = check_plugin_update("custom-wps365-doc", &origin, "now".to_string()).unwrap();
+
+        assert!(!check.available);
+        assert!(check.error.is_none());
+    }
+
+    #[test]
+    fn update_plugin_skill_falls_back_to_marketplace_clone() {
+        // 缓存门控会拦截（同版本 + 内容不同），但不能把用户挡死：克隆有更新内容 → 从克隆更新
+        let fixture = PluginUpdateFixture::new();
+        let library = fixture.write_library("library-old");
+        fixture.add_clone_skill("1.0.0", "clone-new");
+
+        let mut origin = fixture.origin(Some("1.0.0"));
+        update_plugin_skill(&library, "custom-wps365-doc", &mut origin).unwrap();
+
+        let content = fs::read_to_string(library.join("SKILL.md")).unwrap();
+        assert!(
+            content.contains("clone-new"),
+            "应从市场克隆复制新内容，实际：{}",
+            content
+        );
+        // 溯源仍保持缓存形态路径：身份解析依赖 cache/{marketplace}/{plugin} 段
+        assert!(origin
+            .source_path
+            .as_deref()
+            .unwrap_or_default()
+            .contains("/cache/r-d-center/wps-docs/1.0.0/skills/custom-wps365-doc"));
+    }
+
+    #[test]
+    fn update_plugin_skill_rejects_downgrade_before_clearing_library() {
+        // P0 护栏：缓存版本低于库内记录版本 → 必须在清空库内容之前中止
+        let fixture = PluginUpdateFixture::new();
+        let library = fixture.write_library("library-content");
+        let before = fs::read_to_string(library.join("SKILL.md")).unwrap();
+
+        let mut origin = fixture.origin(Some("2.0.0"));
+        let error = update_plugin_skill(&library, "custom-wps365-doc", &mut origin).unwrap_err();
+
+        let message = error.to_string();
+        assert!(message.contains("低于库内记录版本"), "错误应说明降级：{}", message);
+        assert_eq!(
+            fs::read_to_string(library.join("SKILL.md")).unwrap(),
+            before,
+            "库内内容不得被改动"
+        );
+        assert_eq!(
+            origin.version.as_deref(),
+            Some("2.0.0"),
+            "中止时溯源不得被刷新"
+        );
+    }
+
+    #[test]
+    fn update_plugin_skill_rejects_same_version_overwrite() {
+        // P0 护栏：版本号未变且两侧内容不一致 → 拒绝静默回退（库内内容未改动）
+        let fixture = PluginUpdateFixture::new();
+        let library = fixture.write_library("library-content");
+        let before = fs::read_to_string(library.join("SKILL.md")).unwrap();
+
+        let mut origin = fixture.origin(Some("1.0.0"));
+        let error = update_plugin_skill(&library, "custom-wps365-doc", &mut origin).unwrap_err();
+
+        let message = error.to_string();
+        assert!(message.contains("版本号未变更"), "错误应说明同版本：{}", message);
+        assert_eq!(
+            fs::read_to_string(library.join("SKILL.md")).unwrap(),
+            before,
+            "库内内容不得被改动"
+        );
+    }
+
+    #[test]
+    fn update_plugin_skill_allows_same_version_when_content_identical() {
+        // 两侧内容一致时更新是幂等空操作，不应被门控拦下
+        let fixture = PluginUpdateFixture::new();
+        let library = fixture.write_library("x");
+
+        let mut origin = fixture.origin(Some("1.0.0"));
+        update_plugin_skill(&library, "custom-wps365-doc", &mut origin)
+            .expect("同版本同内容不应被拦");
+        assert_eq!(origin.version.as_deref(), Some("1.0.0"));
     }
 }
 

@@ -50,9 +50,8 @@ function handleLocaleChange(loc: Locale) {
   appStore.setLocale(loc);
 }
 
-function handleCheckUpdate() {
-  toast.show(t("settings.update_check_unavailable"), "info");
-}
+// 应用自身未接入更新源（无 tauri-plugin-updater），原先的「检查更新」按钮点了只弹
+// 「暂不支持」= 假入口，已改为静态说明文案，不再提供可点击的假动作。
 
 function parseProjectRoots(text: string) {
   return Array.from(
@@ -482,13 +481,9 @@ async function handleAutoCheckUpdatesChange(enabled: boolean) {
             <div class="text-xs font-medium" style="color: var(--c-text);">{{ t('settings.version_info') }}</div>
             <div class="text-[11px] mt-1" style="color: var(--c-text-secondary);">{{ appVersion || t('app.version') }}</div>
           </div>
-          <button
-            class="text-[11px] px-3 py-1.5 rounded-md cursor-pointer transition-colors"
-            style="background: var(--c-surface); color: var(--c-text); border: 1px solid var(--c-border);"
-            @click="handleCheckUpdate"
-          >
-            {{ t('settings.check_updates') }}
-          </button>
+          <span class="text-[11px] text-right max-w-[220px]" style="color: var(--c-text-secondary);">
+            {{ t('settings.update_manual_hint') }}
+          </span>
         </div>
         <label class="mt-3 flex items-center gap-2 cursor-pointer select-none">
           <input

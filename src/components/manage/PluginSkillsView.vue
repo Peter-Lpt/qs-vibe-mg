@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, onMounted, ref } from "vue";
+import { computed, onActivated, onMounted, ref } from "vue";
 import { useI18n } from "vue-i18n";
 import { useSkillsStore } from "../../stores/skills";
 import { useProjectsStore } from "../../stores/projects";
@@ -22,6 +22,9 @@ const searchQuery = ref("");
 const checkingUpdates = ref(false);
 const updateResults = ref<Record<string, { available: boolean; error?: string }>>({});
 const updatingMarketplace = ref<string | null>(null);
+const checkingMarkets = ref<Set<string>>(new Set());
+// 正在 git pull 市场克隆的市场（独立于检查，两者可同时进行但按钮各自 busy）
+const syncingMarkets = ref<Set<string>>(new Set());
 
 // 是否显示已认领的技能：默认隐藏。
 // 已认领技能同时存在于中心库（主列表）与插件缓存，默认双处展示会造成「重复」观感；
@@ -48,6 +51,35 @@ function saveShowAdopted() {
 function toggleShowAdopted() {
   showAdopted.value = !showAdopted.value;
   saveShowAdopted();
+}
+
+// 用户手动忽略的更新检测（本地偏好，仅影响提示的显示）
+const IGNORED_UPDATES_STORAGE_KEY = "vibe-plugin-update-ignored";
+const ignoredUpdates = ref<Set<string>>(loadIgnoredUpdates());
+
+function loadIgnoredUpdates(): Set<string> {
+  try {
+    const raw = localStorage.getItem(IGNORED_UPDATES_STORAGE_KEY);
+    return new Set<string>(raw ? JSON.parse(raw) : []);
+  } catch {
+    return new Set();
+  }
+}
+
+function isUpdateIgnored(skillId: string): boolean {
+  return ignoredUpdates.value.has(skillId);
+}
+
+function setUpdateIgnored(skillId: string, ignored: boolean) {
+  const next = new Set(ignoredUpdates.value);
+  if (ignored) next.add(skillId);
+  else next.delete(skillId);
+  ignoredUpdates.value = next;
+  try {
+    localStorage.setItem(IGNORED_UPDATES_STORAGE_KEY, JSON.stringify([...next]));
+  } catch {
+    // 存储不可用时仅本次会话生效
+  }
 }
 
 function isAdopted(skill: Skill): boolean {
@@ -539,8 +571,14 @@ async function checkAllPluginUpdates() {
     );
     updateResults.value = results;
     const availableCount = Object.values(results).filter((r) => r.available).length;
+    const blockedCount = Object.entries(results).filter(
+      ([id, r]) => r.error && !isUpdateIgnored(id)
+    ).length;
     if (availableCount > 0) {
       toast.show(t("plugins.updates_found", { count: availableCount }), "info");
+    } else if (blockedCount > 0) {
+      // 有行被后端跳过时「未发现更新」会误导
+      toast.show(t("plugins.all_updates_blocked", { count: blockedCount }), "warning");
     } else {
       toast.show(t("plugins.no_updates_found"), "success");
     }
@@ -551,14 +589,169 @@ async function checkAllPluginUpdates() {
   }
 }
 
+// 市场级动作（组头按钮）：已认领行默认被 filteredSkills 排除，故一律基于全量 pluginSkills 计算
+function marketAdoptedSkills(marketplace: string): Skill[] {
+  return pluginSkills.value.filter(
+    (s) => isAdopted(s) && getMarketplaceName(s) === marketplace
+  );
+}
+
+function marketUpdateCount(marketplace: string): number {
+  return marketAdoptedSkills(marketplace).filter(
+    (s) => updateResults.value[s.id]?.available
+  ).length;
+}
+
+// 被后端跳过自动更新的行（版本号未变/缓存更旧/插件已卸载），排除用户已忽略的
+function marketBlockedSkills(marketplace: string): Skill[] {
+  return marketAdoptedSkills(marketplace).filter(
+    (s) => Boolean(updateResults.value[s.id]?.error) && !isUpdateIgnored(s.id)
+  );
+}
+
+function marketBlockedReasons(marketplace: string): string {
+  return marketBlockedSkills(marketplace)
+    .map((s) => `${s.name || s.id}: ${updateResults.value[s.id]?.error}`)
+    .join("\n");
+}
+
+function isMarketChecking(marketplace: string): boolean {
+  return checkingMarkets.value.has(marketplace);
+}
+
+// 只强制刷新本市场已认领技能（忽略 TTL，不碰其他市场）
+async function checkMarketUpdates(marketplace: string) {
+  const skills = marketAdoptedSkills(marketplace);
+  if (skills.length === 0 || isMarketChecking(marketplace)) return;
+  checkingMarkets.value = new Set([...checkingMarkets.value, marketplace]);
+  try {
+    const next = { ...updateResults.value };
+    await Promise.all(
+      skills.map(async (skill) => {
+        try {
+          const check = await skillsStore.checkSkillUpdate(skill.id, true);
+          next[skill.id] = { available: check.available, error: check.error };
+        } catch (e: unknown) {
+          next[skill.id] = { available: false, error: String(e) };
+        }
+      })
+    );
+    updateResults.value = next;
+    const available = skills.filter((s) => next[s.id]?.available).length;
+    const blocked = skills.filter((s) => next[s.id]?.error).length;
+    if (available > 0) {
+      toast.show(t("plugins.market_updates_found", { count: available }), "info");
+    } else if (blocked > 0) {
+      toast.show(
+        t("plugins.market_update_blocked", { marketplace, count: blocked }),
+        "warning"
+      );
+    } else {
+      toast.show(t("plugins.market_no_updates", { marketplace }), "success");
+    }
+  } finally {
+    const rest = new Set(checkingMarkets.value);
+    rest.delete(marketplace);
+    checkingMarkets.value = rest;
+  }
+}
+
+/**
+ * 同步市场克隆（对官方 CLI 维护的 git 副本做 `git pull --ff-only`），完成后重跑本市场检测。
+ *
+ * 为什么需要这个入口：官方插件缓存只在插件版本号变化时重建。当市场内容变了但版本号没变时，
+ * 缓存永远是旧内容，后端门控会判「方向不明」而拒绝更新——此时唯一出路是先拉克隆。
+ */
+async function syncMarket(marketplace: string) {
+  if (syncingMarkets.value.has(marketplace)) return;
+  syncingMarkets.value = new Set([...syncingMarkets.value, marketplace]);
+  try {
+    const results = await skillsStore.syncPluginMarketplace(marketplace);
+    const failed = results.filter((r) => !r.updated && !r.message.includes("已是最新"));
+    const changed = results.filter((r) => r.updated);
+    if (failed.length > 0) {
+      toast.show(
+        failed.map((r) => `${r.vendor}: ${r.message}`).join("；"),
+        "warning"
+      );
+    } else if (changed.length > 0) {
+      toast.show(
+        t("plugins.market_synced", {
+          marketplace,
+          detail: changed.map((r) => `${r.vendor} ${r.message}`).join("；"),
+        }),
+        "success"
+      );
+    } else {
+      toast.show(t("plugins.market_already_latest", { marketplace }), "info");
+    }
+    // 克隆有变化才需要重查（拉取前后 commit 相同说明内容没变，省一次磁盘扫描）
+    if (changed.length > 0) {
+      await checkMarketUpdates(marketplace);
+    }
+  } catch (e: unknown) {
+    toast.show(String(e), "error");
+  } finally {
+    const rest = new Set(syncingMarkets.value);
+    rest.delete(marketplace);
+    syncingMarkets.value = rest;
+  }
+}
+
+function isMarketSyncing(marketplace: string): boolean {
+  return syncingMarkets.value.has(marketplace);
+}
+
+// 官方 CLI 修复命令（只产出可复制文本，不代执行、不写 Claude/Codex 状态文件）
+function marketFixCommands(
+  marketplace: string,
+  vendor: string,
+  blocked: Skill[]
+): string[] {
+  const plugins = [
+    ...new Set(blocked.map((s) => getPluginMeta(s).pluginName)),
+  ].filter((name) => name && name !== marketplace);
+  if (vendor === "codex") {
+    return [
+      `codex plugin marketplace upgrade ${marketplace}`,
+      ...plugins.map((p) => `codex plugin add ${p}@${marketplace}`),
+    ];
+  }
+  return [
+    `claude plugin marketplace update ${marketplace}`,
+    ...plugins.map((p) => `claude plugin update ${p}`),
+  ];
+}
+
+function copyFixCommands(marketplace: string, vendor: string) {
+  const commands = marketFixCommands(
+    marketplace,
+    vendor,
+    marketBlockedSkills(marketplace)
+  ).join("\n");
+  navigator.clipboard?.writeText(commands).then(
+    () => toast.show(t("plugins.fix_command_copied"), "success"),
+    () => toast.show(commands, "info")
+  );
+}
+
 // 更新同一 marketplace 的所有 plugin skills
 async function handleUpdateMarketplace(marketplace: string) {
   updatingMarketplace.value = marketplace;
+  const blockedBefore = marketBlockedSkills(marketplace).length;
   try {
     const updatedIds = await skillsStore.updatePluginSkillsFromMarketplace(marketplace);
-    // 未命中任何行时不要报「成功更新 0 个」：否则看起来像点了没反应（徽章也不会变）
+    // 未命中任何行时不要报「成功更新 0 个」：否则看起来像点了没反应（徽章也不会变）。
+    // 若这些行本就被后端判为「不可自动更新」，要点明原因与修复路径。
     if (updatedIds.length === 0) {
-      toast.show(t("plugins.marketplace_nothing_updated", { marketplace }), "warning");
+      if (blockedBefore > 0) {
+        toast.show(
+          t("plugins.market_update_blocked", { marketplace, count: blockedBefore }),
+          "warning"
+        );
+      } else {
+        toast.show(t("plugins.marketplace_nothing_updated", { marketplace }), "warning");
+      }
     } else {
       toast.show(t("plugins.marketplace_updated", { count: updatedIds.length, marketplace }), "success");
     }
@@ -576,6 +769,18 @@ async function handleUpdateMarketplace(marketplace: string) {
 }
 
 onMounted(() => {
+  fetchPluginSkills();
+});
+
+// KeepAlive 下三个视图共享实例：只在 onMounted 拉数据会让本页切回来仍是陈旧快照
+// （在别处认领/更新/分发后回到插件页看到的是旧状态）。首次激活由 onMounted 负责，
+// 之后的激活都重拉一次（fetchPluginSkills 自带 loading 互斥）。
+let skipNextActivate = true;
+onActivated(() => {
+  if (skipNextActivate) {
+    skipNextActivate = false;
+    return;
+  }
   fetchPluginSkills();
 });
 </script>
@@ -764,6 +969,95 @@ onMounted(() => {
                 class="rounded-full px-1.5 text-[9px]"
                 style="background: var(--c-plugin-light, rgba(139, 92, 246, 0.15)); color: var(--c-plugin, #8b5cf6);"
               >{{ group.skills.length }}</span>
+              <!-- 市场级动作：已认领行默认隐藏，故基于全量 pluginSkills 计算 -->
+              <div class="ml-auto flex shrink-0 items-center gap-1" @click.stop>
+                <span
+                  v-if="marketUpdateCount(group.key) > 0"
+                  class="rounded px-1.5 py-0.5 text-[10px] font-medium"
+                  style="background: var(--c-warning-light, rgba(234, 179, 8, 0.15)); color: var(--c-warning, #eab308);"
+                >
+                  {{ t("plugins.market_updates_found", { count: marketUpdateCount(group.key) }) }}
+                </span>
+                <span
+                  v-if="marketBlockedSkills(group.key).length > 0"
+                  class="cursor-help rounded px-1.5 py-0.5 text-[10px] font-medium"
+                  style="background: var(--c-warning-light, rgba(234, 179, 8, 0.15)); color: var(--c-warning, #eab308);"
+                  :title="marketBlockedReasons(group.key)"
+                >
+                  {{ t("plugins.market_blocked_count", { count: marketBlockedSkills(group.key).length }) }}
+                </span>
+                <template v-if="marketAdoptedSkills(group.key).length > 0">
+                  <!-- 先拉克隆再更新：缓存因版本号未变而陈旧时，这是产品内唯一的出路 -->
+                  <button
+                    class="market-action-btn"
+                    :disabled="isMarketSyncing(group.key) || isMarketChecking(group.key)"
+                    :title="t('plugins.market_sync_hint')"
+                    @click.stop="syncMarket(group.key)"
+                  >
+                    <DownloadCloud
+                      :size="12"
+                      :class="{ 'animate-bounce': isMarketSyncing(group.key) }"
+                    />
+                    {{ isMarketSyncing(group.key) ? t("plugins.market_syncing") : t("plugins.market_sync") }}
+                  </button>
+                  <button
+                    class="market-action-btn"
+                    :disabled="isMarketChecking(group.key)"
+                    @click.stop="checkMarketUpdates(group.key)"
+                  >
+                    <RefreshCw :size="12" :class="{ 'animate-spin': isMarketChecking(group.key) }" />
+                    {{ t("plugins.market_check_updates") }}
+                  </button>
+                  <button
+                    class="market-action-btn"
+                    :disabled="updatingMarketplace === group.key"
+                    @click.stop="handleUpdateMarketplace(group.key)"
+                  >
+                    <CloudDownload
+                      :size="12"
+                      :class="{ 'animate-spin': updatingMarketplace === group.key }"
+                    />
+                    {{ t("plugins.market_update_adopted") }}
+                  </button>
+                </template>
+              </div>
+            </div>
+
+            <!-- 自动更新被跳过：原因与修复路径（只给命令文本，不代执行官方 CLI） -->
+            <div
+              v-if="marketBlockedSkills(group.key).length > 0"
+              class="mt-1.5 flex items-start gap-2 rounded-md px-2.5 py-1.5 text-[10px] leading-relaxed"
+              style="background: var(--c-warning-light, rgba(234, 179, 8, 0.12)); color: var(--c-warning, #eab308);"
+            >
+              <TriangleAlert :size="12" class="mt-0.5 shrink-0" />
+              <div class="min-w-0 flex-1">
+                <div class="font-medium">
+                  {{ t("plugins.blocked_notice_title", { count: marketBlockedSkills(group.key).length }) }}
+                </div>
+                <div class="mt-0.5" style="color: var(--c-text-secondary);">
+                  {{ t("plugins.blocked_notice_hint") }}
+                </div>
+                <pre
+                  class="mt-1 overflow-x-auto whitespace-pre font-mono text-[10px]"
+                  style="color: var(--c-text);"
+                >{{ marketFixCommands(group.key, section.key, marketBlockedSkills(group.key)).join("\n") }}</pre>
+              </div>
+              <button
+                class="shrink-0 cursor-pointer rounded px-1.5 py-0.5 text-[10px] font-medium transition-colors hover:brightness-110"
+                style="background: var(--c-surface-hover, rgba(127,127,127,0.12)); color: var(--c-text);"
+                @click.stop="copyFixCommands(group.key, section.key)"
+              >
+                {{ t("plugins.copy_fix_command") }}
+              </button>
+              <!-- 缓存陈旧/版本号未变时的正解：先拉市场克隆，再从克隆更新 -->
+              <button
+                class="shrink-0 cursor-pointer rounded px-1.5 py-0.5 text-[10px] font-medium transition-colors hover:brightness-110"
+                style="background: var(--c-primary, #3b82f6); color: #fff;"
+                :disabled="isMarketSyncing(group.key)"
+                @click.stop="syncMarket(group.key)"
+              >
+                {{ t("plugins.blocked_sync_first") }}
+              </button>
             </div>
 
             <!-- 技能卡 -->
@@ -838,15 +1132,33 @@ onMounted(() => {
                     <CloudDownload :size="10" />
                     {{ t("plugins.update_available") }}
                   </span>
-                  <!-- 更新异常提示（如插件已被卸载） -->
+                  <!-- 自动更新被跳过（版本号未变/缓存未重建/插件已卸载；tooltip 含原因与命令） -->
                   <span
-                    v-if="isAdopted(skill) && updateResults[skill.id]?.error"
+                    v-if="isAdopted(skill) && updateResults[skill.id]?.error && !isUpdateIgnored(skill.id)"
                     class="text-[10px] px-1.5 py-0.5 rounded font-medium shrink-0 flex items-center gap-1 cursor-help"
-                    style="background: var(--c-danger-light, rgba(239, 68, 68, 0.15)); color: var(--c-danger, #ef4444);"
+                    style="background: var(--c-warning-light, rgba(234, 179, 8, 0.15)); color: var(--c-warning, #eab308);"
                     :title="updateResults[skill.id]?.error"
                   >
                     <TriangleAlert :size="10" />
-                    {{ t("manage.status_update_error") }}
+                    {{ t("plugins.update_blocked") }}
+                  </span>
+                  <button
+                    v-if="isAdopted(skill) && updateResults[skill.id]?.error && !isUpdateIgnored(skill.id)"
+                    class="shrink-0 cursor-pointer rounded p-0.5 transition-colors hover:bg-[var(--c-surface-hover)]"
+                    style="color: var(--c-text-secondary);"
+                    :title="t('plugins.ignore_update')"
+                    @click.stop="setUpdateIgnored(skill.id, true)"
+                  >
+                    <EyeOff :size="11" />
+                  </button>
+                  <span
+                    v-if="isAdopted(skill) && updateResults[skill.id]?.error && isUpdateIgnored(skill.id)"
+                    class="text-[10px] px-1.5 py-0.5 rounded font-medium shrink-0 cursor-pointer"
+                    style="background: var(--c-surface-hover, rgba(127,127,127,0.12)); color: var(--c-text-secondary);"
+                    :title="t('plugins.restore_update')"
+                    @click.stop="setUpdateIgnored(skill.id, false)"
+                  >
+                    {{ t("plugins.update_ignored") }}
                   </span>
                   <!-- 认领 split：全局=「认领」到库（现状不变）+菜单「认领到项目…」；
                        项目上下文=主按钮直接认领到当前项目（§7.6 隐式解析）+菜单「认领到库…」 -->
@@ -1037,5 +1349,32 @@ onMounted(() => {
   line-height: 1.5;
   max-height: 3em;
   overflow: hidden;
+}
+
+/* 市场组头动作按钮：两个按钮同规格 */
+.market-action-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  height: 24px;
+  padding: 0 8px;
+  border: 1px solid var(--c-border);
+  border-radius: 6px;
+  background: var(--c-surface);
+  color: var(--c-text-secondary);
+  font-size: 10px;
+  font-weight: 500;
+  cursor: pointer;
+  transition: background 0.15s ease, color 0.15s ease;
+}
+
+.market-action-btn:hover:not(:disabled) {
+  background: var(--c-surface-hover);
+  color: var(--c-text);
+}
+
+.market-action-btn:disabled {
+  opacity: 0.5;
+  cursor: not-allowed;
 }
 </style>

@@ -1,7 +1,7 @@
 import { defineStore } from "pinia";
 import { computed, ref, watch } from "vue";
 import { invoke } from "@tauri-apps/api/core";
-import type { AppConfig, Skill, SkillUpdateCheck, SyncTarget } from "../types";
+import type { AppConfig, PluginMarketplaceSync, Skill, SkillUpdateCheck, SyncTarget } from "../types";
 import { useAgentsStore } from "./agents";
 import { useAppStore } from "./app";
 
@@ -206,6 +206,28 @@ export const useSkillsStore = defineStore("skills", () => {
     return updatedIds;
   }
 
+  /**
+   * 同步市场克隆（对官方 CLI 维护的 git 副本做 `git pull --ff-only`）。
+   *
+   * 为什么需要：官方插件缓存只在 plugin.json 版本号变化时重建。版本号没变而市场已更新时，
+   * 缓存永远是旧内容——只有克隆能拉到真值。同步成功后清掉该市场的检测缓存，由调用方重跑检查。
+   */
+  async function syncPluginMarketplace(marketplace: string): Promise<PluginMarketplaceSync[]> {
+    const results = await invoke<PluginMarketplaceSync[]>("sync_plugin_marketplace", { marketplace });
+    if (results.some((item) => item.updated)) {
+      for (const skill of skills.value) {
+        // 市场名在来源上（SkillSource.plugin_marketplace），Skill 自身只有 plugin_source 展示串
+        if (skill.sources.some((source) => source.plugin_marketplace === marketplace)) {
+          updateCheckCache.delete(skill.id);
+          const next = { ...updateChecks.value };
+          delete next[skill.id];
+          updateChecks.value = next;
+        }
+      }
+    }
+    return results;
+  }
+
   // 检查插件更新（带 TTL 保护，进入页面时自动调用；复用 checkSkillUpdate 的缓存）
   async function checkPluginUpdates(skillIds: string[]): Promise<Record<string, { available: boolean; error?: string }>> {
     const results: Record<string, { available: boolean; error?: string }> = {};
@@ -382,6 +404,7 @@ export const useSkillsStore = defineStore("skills", () => {
     installSkillFromSource,
     updateSkill,
     updatePluginSkillsFromMarketplace,
+    syncPluginMarketplace,
     checkSkillUpdate,
     checkAllSkillUpdates,
     loadUpdateChecks,

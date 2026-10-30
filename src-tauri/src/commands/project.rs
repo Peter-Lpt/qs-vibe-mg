@@ -1,4 +1,4 @@
-//! v0.4：项目作用域命令面（copy-first 模型，见 docs/v0.4/01-project-scope-skills-design.md）。
+//! v0.4：项目作用域命令面（copy-first 模型）。
 //!
 //! 安全红线（全部命令统一执行）：
 //! 1. `validate_skill_id` 先行——skill_id 参与路径拼接；

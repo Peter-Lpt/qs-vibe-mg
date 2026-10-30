@@ -57,7 +57,8 @@ export function useSkillActions(t: (key: string, params?: Record<string, unknown
 
   async function deleteProjectSkill(skill: Skill, source: SkillActionSource) {
     await skillsStore.deleteProjectSource(skill.id, source.path);
-    toast.show(t("skills.deleted_from_library", { skill: skill.name || skill.id }), "success");
+    // 项目副本删除 ≠ 从技能库删除：库内条目仍在，文案必须区分（否则用户以为库被清了）
+    toast.show(t("skills.deleted_from_project", { skill: skill.name || skill.id }), "success");
   }
 
   // 冗余清理：link/unlink/syncToLibrary/relink 包装已删除——

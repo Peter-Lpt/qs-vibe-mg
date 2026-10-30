@@ -23,11 +23,13 @@ const { t } = useI18n();
 const editName = ref("");
 const editPath = ref("");
 const editDetectDir = ref("");
+const saveError = ref<string | null>(null);
 
 function startEditing() {
   editName.value = props.agent.name;
   editPath.value = props.agent.skills_dir;
   editDetectDir.value = props.agent.detect_dir || "";
+  saveError.value = null;
   emit("edit");
 }
 
@@ -44,7 +46,16 @@ async function pickDir(target: "path" | "detect") {
 }
 
 function save() {
-  if (!editName.value.trim() || !editPath.value.trim()) return;
+  // 静默 return 会让用户以为点了没反应：必填项缺失必须给可见原因
+  if (!editName.value.trim()) {
+    saveError.value = t("settings.agent_name_required");
+    return;
+  }
+  if (!editPath.value.trim()) {
+    saveError.value = t("settings.agent_path_required");
+    return;
+  }
+  saveError.value = null;
   emit("save", {
     name: editName.value.trim(),
     skillsDir: editPath.value.trim(),
@@ -206,6 +217,7 @@ const dirTitle = computed(() => {
             @click="pickDir('detect')"
           >{{ t('settings.agent_pick_dir') }}</button>
         </div>
+        <p v-if="saveError" class="text-[11px]" style="color: var(--c-danger);" role="alert">{{ saveError }}</p>
         <div class="flex gap-1.5">
           <button
             class="text-[11px] px-2.5 py-1 rounded-md cursor-pointer font-medium"

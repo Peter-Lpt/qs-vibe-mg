@@ -197,10 +197,15 @@ pub fn dir_hash_into(cache: &mut HashCache, dir: &Path) -> String {
 /// copy-first 幂等（sync_library_to_project 的「副本一致 → no-op」）与漂移
 /// 检测才成立；`.git` 忽略同理保证项目副本带 git 元数据时仍可判等。
 /// 新增任何 vibe 状态文件都必须同步加入本列表 + `copy_skill_dir_all` 的跳过列表。
+///
+/// `__pycache__` 是 Python 脚本运行时自己生成的字节码缓存：技能被调用过、或副本被
+/// 分发到项目后跑过一次，就会出现。它随「哪一侧跑过」而不同，不是技能内容 ——
+/// 不忽略会造成两类误报（实机 aws-assistant 已撞上）：插件页拿库内哈希与插件缓存
+/// 比较时谎报「有更新」/红标，项目 copy-first 的漂移检测谎报「副本已漂移」。
 fn is_hash_ignored_name(name: &str) -> bool {
     matches!(
         name,
-        ".git" | ".vibe-origin.json" | ".vibe-origin" | ".vibe-hash-cache.json"
+        ".git" | ".vibe-origin.json" | ".vibe-origin" | ".vibe-hash-cache.json" | "__pycache__"
     )
 }
 
@@ -210,13 +215,17 @@ mod tests {
     use std::io::Write;
 
     fn make_dir() -> std::path::PathBuf {
+        // 并发用例可能在同一时钟粒度内取到相同 nanos，此时 remove_dir_all 会删掉
+        // 另一个用例的目录（File::create 报 NotFound）；加序号保证路径唯一。
+        static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
         let base = std::env::temp_dir().join(format!(
-            "qs_hash_test_{}_{}",
+            "qs_hash_test_{}_{}_{}",
             std::process::id(),
             std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)
                 .unwrap()
-                .as_nanos()
+                .as_nanos(),
+            SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
         ));
         let _ = std::fs::remove_dir_all(&base);
         std::fs::create_dir_all(&base).unwrap();
@@ -275,6 +284,20 @@ mod tests {
         let h2 = dir_hash(&dir);
 
         assert_eq!(h1, h2);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn hash_ignores_python_runtime_cache() {
+        // 实机场景：库内副本跑过 Python（有 __pycache__），插件缓存没跑过 → 内容判等
+        let dir = make_dir();
+        let h1 = dir_hash(&dir);
+        std::fs::create_dir_all(dir.join("__pycache__")).unwrap();
+        std::fs::write(dir.join("__pycache__").join("x.cpython-311.pyc"), b"bytecode").unwrap();
+        assert_eq!(h1, dir_hash(&dir));
+        // 真实内容变更仍可检出
+        std::fs::write(dir.join("script.py"), b"print(1)").unwrap();
+        assert_ne!(h1, dir_hash(&dir));
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

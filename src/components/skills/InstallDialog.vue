@@ -210,7 +210,11 @@ const targetAgents = computed(() =>
 );
 const selectedTargets = ref<Set<string>>(new Set());
 const linking = ref(false);
-const busy = computed(() => installing.value || linking.value);
+// 部分链接失败时的「仅重试链接」状态：技能已装好，只差几个 agent 的链接。
+// 不提供这个出口的话，用户只能关掉弹窗再重装 —— 会撞「已存在」死路。
+const retryingLinks = ref(false);
+const pendingLinks = ref<{ skillId: string; agents: { id: string; name: string }[] } | null>(null);
+const busy = computed(() => installing.value || linking.value || retryingLinks.value);
 const allTargetsSelected = computed(
   () => targetAgents.value.length > 0 && selectedTargets.value.size === targetAgents.value.length
 );
@@ -337,20 +341,26 @@ async function handleInstall() {
     const targets = [...selectedTargets.value];
     if (targets.length > 0) {
       linking.value = true;
-      const failed: string[] = [];
+      const failed: { id: string; name: string }[] = [];
       for (const agentId of targets) {
         try {
           await skillsStore.createLink(skill.id, agentId, true);
         } catch {
-          failed.push(agentsStore.agents.find((a) => a.id === agentId)?.name || agentId);
+          failed.push({
+            id: agentId,
+            name: agentsStore.agents.find((a) => a.id === agentId)?.name || agentId,
+          });
         }
       }
       await skillsStore.refreshSkills();
       await agentsStore.fetchAgents();
       if (failed.length > 0) {
         // M12：分隔符不再硬编码中文标点
-        installError.value = `${t("skills.install_link_failed", { count: failed.length })}: ${failed.join(", ")}`;
-        return; // 部分失败时留在弹窗展示，可关闭或重试
+        pendingLinks.value = { skillId: skill.id, agents: failed };
+        installError.value = `${t("skills.install_link_failed", { count: failed.length })}: ${failed
+          .map((a) => a.name)
+          .join(", ")}`;
+        return; // 部分失败时留在弹窗展示，可关闭或「仅重试链接」
       }
     }
     emit("close");
@@ -360,6 +370,38 @@ async function handleInstall() {
   } finally {
     installing.value = false;
     linking.value = false;
+  }
+}
+
+/** 只重试失败的 agent 链接：技能已在库内，重跑安装会撞「已存在」，所以必须独立出口 */
+async function retryFailedLinks() {
+  const pending = pendingLinks.value;
+  if (!pending || retryingLinks.value) return;
+  retryingLinks.value = true;
+  const stillFailed: { id: string; name: string }[] = [];
+  try {
+    for (const agent of pending.agents) {
+      try {
+        await skillsStore.createLink(pending.skillId, agent.id, true);
+      } catch {
+        stillFailed.push(agent);
+      }
+    }
+    await skillsStore.refreshSkills();
+    await agentsStore.fetchAgents();
+    if (stillFailed.length === 0) {
+      pendingLinks.value = null;
+      installError.value = null;
+      toast.show(t("skills.retry_links_success"), "success");
+      emit("close");
+    } else {
+      pendingLinks.value = { skillId: pending.skillId, agents: stillFailed };
+      installError.value = `${t("skills.install_link_failed", { count: stillFailed.length })}: ${stillFailed
+        .map((a) => a.name)
+        .join(", ")}`;
+    }
+  } finally {
+    retryingLinks.value = false;
   }
 }
 
@@ -586,6 +628,17 @@ const submitLabel = computed(() => {
 
           <div v-if="installError" class="install-error" role="alert">
             {{ installError }}
+            <button
+              v-if="pendingLinks"
+              type="button"
+              class="mt-2 inline-flex items-center gap-1 rounded px-2 py-1 text-xs"
+              style="background: var(--c-primary); color: white;"
+              :disabled="retryingLinks"
+              @click="retryFailedLinks"
+            >
+              <RefreshCw :size="12" :class="{ 'animate-spin': retryingLinks }" />
+              {{ t("skills.retry_links_only") }}
+            </button>
           </div>
         </div>
         <div class="modal-actions install-actions">

@@ -4,7 +4,7 @@
 //! 项目作用域 = root.join(subdir)，root 必须精确命中 config.project_roots、
 //! subdir 必须在**沙箱校验集**（启用派生 ∪ 全部 agent 声明 ∪ 通用 "skills" ∪
 //! 遗留清单，见 `utils::config::project_skill_subdir_sandbox`）白名单内。
-//! 项目目标**不注册进 agents 体系**（方案 B，见 docs/v0.4 设计文档 §4.2）——
+//! 项目目标**不注册进 agents 体系**（方案 B）——
 //! 本模块是唯一的定位/守卫入口。
 
 use std::path::{Path, PathBuf};
