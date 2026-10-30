@@ -167,8 +167,16 @@ export const useAppStore = defineStore("app", () => {
     persist("vibe-active-view", view);
   }
 
+  let themeSwitchTimer: number | undefined;
+
   function applyTheme(mode: ThemeMode) {
     const root = document.documentElement;
+    // 主题切换过渡：只在切换瞬间给根节点挂 class，避免给全站常驻 transition
+    root.classList.add("theme-switching");
+    window.clearTimeout(themeSwitchTimer);
+    themeSwitchTimer = window.setTimeout(() => {
+      root.classList.remove("theme-switching");
+    }, 280);
     root.classList.remove("light", "dark");
 
     if (mode === "system") {

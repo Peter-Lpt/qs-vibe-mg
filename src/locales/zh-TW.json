@@ -548,6 +548,7 @@
     "action_import_project_linked": "並入庫（專案改連結）",
     "action_unknown": "未知操作",
     "action_delete_project_source": "刪除專案來源",
+    "action_remove_agent_copy": "刪除 Agent 本機副本",
     "action_update": "更新技能"
   },
   "errors": {},

@@ -34,6 +34,9 @@ const actionTypes = [
   { value: "install_to_project", labelKey: "history.action_install_to_project" },
   { value: "update_project_copy", labelKey: "history.action_update_project_copy" },
   { value: "import_project_linked", labelKey: "history.action_import_project_linked" },
+  // 既有但此前漏进筛选列表的动作（否则筛选下拉里永远选不到这两类历史）
+  { value: "update", labelKey: "history.action_update" },
+  { value: "remove_agent_copy", labelKey: "history.action_remove_agent_copy" },
   { value: "unknown", labelKey: "history.action_unknown" },
 ];
 
@@ -214,6 +217,10 @@ function getActionIcon(action: string): Component {
       return Download;
     case "delete":
       return Trash2;
+    case "remove_agent_copy":
+      return Trash2;
+    case "update":
+      return RefreshCw;
     // v0.4 M3：项目操作图标
     case "install_to_project":
       return Send;
@@ -243,7 +250,10 @@ function getActionColor(action: string): string {
     case "install":
       return "var(--c-success)";
     case "delete":
+    case "remove_agent_copy":
       return "var(--c-danger)";
+    case "update":
+      return "var(--c-primary)";
     // v0.4 M3：项目操作配色（分发/并入 primary，副本更新 warning，删项目来源 danger）
     case "install_to_project":
     case "import_project_linked":
@@ -344,16 +354,15 @@ async function handleClearHistory() {
 </script>
 
 <template>
-  <div>
+  <section class="workspace-panel !p-3">
     <!-- 标题行 -->
-    <div class="flex items-center justify-between mb-5">
+    <div class="flex items-center justify-between gap-3">
       <h2 class="text-base font-semibold" style="color: var(--c-text);">
         {{ t('history.tab_title') }}
       </h2>
       <button
         v-if="historyStore.entries.length > 0"
-        class="flex items-center gap-1 px-3 py-1.5 text-xs rounded-md border cursor-pointer transition-colors hover:opacity-80"
-        style="border-color: var(--c-border); color: var(--c-text-secondary); background: var(--c-surface);"
+        class="mini-button"
         @click="showClearConfirm = true"
       >
         <Trash2 :size="14" class="shrink-0" />
@@ -362,17 +371,17 @@ async function handleClearHistory() {
     </div>
 
     <!-- 搜索+过滤工具栏 -->
-    <div class="flex items-center gap-3 mb-4">
+    <div class="mt-2.5 flex items-center gap-3">
       <input
         v-model="historyStore.searchQuery"
-        class="flex-1 px-3 py-1.5 text-xs rounded-md border outline-none transition-colors focus:border-[var(--c-primary)]"
+        class="flex-1 rounded-md border px-3 py-2 text-xs outline-none transition-colors focus:border-[var(--c-primary)]"
         :placeholder="t('history.search_placeholder')"
         style="border-color: var(--c-border); background: var(--c-surface); color: var(--c-text);"
       />
       <div class="relative shrink-0">
         <select
           v-model="historyStore.actionFilter"
-          class="appearance-none px-3 py-1.5 pr-8 text-xs rounded-md border outline-none cursor-pointer transition-colors"
+          class="appearance-none rounded-md border px-3 py-2 pr-8 text-xs outline-none cursor-pointer transition-colors"
           style="border-color: var(--c-border); background: var(--c-surface); color: var(--c-text); min-width: 110px;"
           @focus="($event.target as HTMLElement).style.borderColor = 'var(--c-primary)'"
           @blur="($event.target as HTMLElement).style.borderColor = 'var(--c-border)'"
@@ -403,7 +412,7 @@ async function handleClearHistory() {
     </div>
 
     <!-- 加载态 -->
-    <div v-if="historyStore.loading" class="space-y-3">
+    <div v-if="historyStore.loading" class="mt-3 space-y-3">
       <SkeletonCard v-for="i in 3" :key="i" :lines="1" />
     </div>
 
@@ -415,27 +424,22 @@ async function handleClearHistory() {
     />
 
     <!-- 表格 -->
-    <div v-else class="overflow-x-auto">
+    <div v-else class="mt-1 overflow-x-auto">
       <table class="w-full text-xs border-collapse">
         <thead>
-          <tr
-            class="text-left text-xs font-medium"
-            style="color: var(--c-text-secondary); border-bottom: 1px solid var(--c-border);"
-          >
-            <th class="py-2 pr-3 font-medium">{{ t('history.col_time') }}</th>
-            <th class="py-2 pr-3 font-medium">{{ t('history.col_action') }}</th>
-            <th class="py-2 pr-3 font-medium">{{ t('history.col_detail') }}</th>
-            <th class="py-2 pr-3 font-medium">{{ t('history.col_status') }}</th>
-            <th class="py-2 font-medium text-right">{{ t('history.col_actions') }}</th>
+          <tr class="history-head-row text-left">
+            <th class="history-th">{{ t('history.col_time') }}</th>
+            <th class="history-th">{{ t('history.col_action') }}</th>
+            <th class="history-th">{{ t('history.col_detail') }}</th>
+            <th class="history-th">{{ t('history.col_status') }}</th>
+            <th class="history-th text-right">{{ t('history.col_actions') }}</th>
           </tr>
         </thead>
         <tbody>
           <template v-for="group in groupedEntries" :key="group.key">
-          <tr style="background: var(--c-surface-muted);">
+          <tr class="history-group-row">
             <td
               colspan="5"
-              class="px-3 py-1.5 text-[11px] font-medium"
-              style="color: var(--c-text-secondary);"
             >
               {{ t(`history.group_${group.key}`) }}
             </td>
@@ -443,13 +447,13 @@ async function handleClearHistory() {
           <tr
             v-for="entry in group.entries"
             :key="entry.id"
-            class="border-b transition-colors hover:opacity-90"
+            class="border-b transition-colors hover:bg-[var(--c-surface-hover)]"
             :style="{
               borderColor: 'var(--c-border)',
               opacity: entry.undone ? 0.55 : 1,
             }"
           >
-            <td class="py-2.5 pr-3 whitespace-nowrap" style="color: var(--c-text-secondary);">
+            <td class="num py-2.5 pr-3 whitespace-nowrap" style="color: var(--c-text-secondary);">
               {{ formatTime(entry.timestamp) }}
             </td>
             <td class="py-2.5 pr-3">
@@ -484,8 +488,7 @@ async function handleClearHistory() {
             <td class="py-2.5 text-right">
               <button
                 v-if="canUndoEntry(entry)"
-                class="px-2 py-1 text-xs rounded border cursor-pointer transition-colors hover:opacity-80 disabled:opacity-45 disabled:cursor-not-allowed inline-flex items-center gap-1"
-                style="border-color: var(--c-border); color: var(--c-primary);"
+                class="mini-button inline-flex items-center gap-1 disabled:opacity-45 disabled:cursor-not-allowed"
                 :title="t('history.undo_entry')"
                 :disabled="entryBusy !== null"
                 @click="handleEntryUndo(entry.id)"
@@ -495,8 +498,7 @@ async function handleClearHistory() {
               </button>
               <button
                 v-else-if="canRedoEntry(entry)"
-                class="px-2 py-1 text-xs rounded border cursor-pointer transition-colors hover:opacity-80 disabled:opacity-45 disabled:cursor-not-allowed inline-flex items-center gap-1"
-                style="border-color: var(--c-border); color: var(--c-primary);"
+                class="mini-button inline-flex items-center gap-1 disabled:opacity-45 disabled:cursor-not-allowed"
                 :title="t('history.redo_entry')"
                 :disabled="entryBusy !== null"
                 @click="handleEntryRedo(entry.id)"
@@ -506,8 +508,7 @@ async function handleClearHistory() {
               </button>
               <button
                 v-else-if="isUndoOnlyRedoTop(entry)"
-                class="px-2 py-1 text-xs rounded border cursor-not-allowed transition-colors inline-flex items-center gap-1 opacity-45"
-                style="border-color: var(--c-border); color: var(--c-text-secondary);"
+                class="mini-button inline-flex cursor-not-allowed items-center gap-1 opacity-45"
                 :title="t('history.redo_entry')"
                 :disabled="entryBusy !== null"
                 @click="handleEntryRedo(entry.id)"
@@ -532,11 +533,10 @@ async function handleClearHistory() {
     <!-- 分页 -->
     <div
       v-if="totalPages > 1"
-      class="flex items-center justify-center gap-3 mt-4"
+      class="mt-3 flex items-center justify-center gap-3"
     >
       <button
-        class="px-2.5 py-1 text-xs rounded-md border cursor-pointer disabled:opacity-40 disabled:cursor-not-allowed transition-colors hover:opacity-80"
-        style="border-color: var(--c-border); color: var(--c-text); background: var(--c-surface);"
+        class="mini-button disabled:opacity-40 disabled:cursor-not-allowed"
         :disabled="currentPage <= 1"
         @click="currentPage = Math.max(1, currentPage - 1)"
       >
@@ -546,8 +546,7 @@ async function handleClearHistory() {
         {{ t('history.page_info', { current: currentPage, total: totalPages }) }}
       </span>
       <button
-        class="px-2.5 py-1 text-xs rounded-md border cursor-pointer disabled:opacity-40 disabled:cursor-not-allowed transition-colors hover:opacity-80"
-        style="border-color: var(--c-border); color: var(--c-text); background: var(--c-surface);"
+        class="mini-button disabled:opacity-40 disabled:cursor-not-allowed"
         :disabled="currentPage >= totalPages"
         @click="currentPage = Math.min(totalPages, currentPage + 1)"
       >
@@ -564,5 +563,57 @@ async function handleClearHistory() {
       @confirm="handleClearHistory"
       @cancel="showClearConfirm = false"
     />
-  </div>
+  </section>
 </template>
+
+<style scoped>
+/* 面板内的小动作按钮：清空 / 行内撤销 / 分页，统一替代散落的 inline border 样式 */
+.mini-button {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 4px 10px;
+  border-radius: var(--radius-md);
+  border: 1px solid var(--c-border);
+  background: var(--c-surface);
+  color: var(--c-text);
+  font-size: 11px;
+  cursor: pointer;
+  transition:
+    background-color var(--dur-fast) var(--ease-out),
+    border-color var(--dur-fast) var(--ease-out),
+    color var(--dur-fast) var(--ease-out),
+    transform var(--dur-fast) var(--ease-out);
+}
+
+.mini-button:hover:not(:disabled) {
+  border-color: color-mix(in srgb, var(--c-primary) 30%, var(--c-border));
+  background: var(--c-surface-hover);
+}
+
+.mini-button:active:not(:disabled) {
+  transform: scale(0.98);
+}
+
+.history-head-row {
+  border-bottom: 1px solid var(--c-border);
+}
+
+.history-th {
+  padding: 0 12px 8px 0;
+  font-size: 11px;
+  font-weight: 600;
+  letter-spacing: 0.02em;
+  color: var(--c-text-secondary);
+}
+
+.history-group-row > td {
+  padding: 5px 12px;
+  font-size: 10.5px;
+  font-weight: 600;
+  letter-spacing: 0.07em;
+  text-transform: uppercase;
+  color: var(--c-text-tertiary);
+  background: var(--c-surface-muted);
+}
+</style>

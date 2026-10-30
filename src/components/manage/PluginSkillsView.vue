@@ -840,11 +840,9 @@ onActivated(() => {
           </button>
         </div>
       </div>
-    </section>
 
-    <!-- 搜索 -->
-    <section class="workspace-panel !p-3">
-      <div class="relative min-w-0">
+      <!-- 搜索 -->
+      <div class="relative mt-2.5 min-w-0">
         <Search
           :size="14"
           class="pointer-events-none absolute left-3 top-1/2 -translate-y-1/2"
@@ -913,7 +911,7 @@ onActivated(() => {
       <section v-for="section in vendorSections" :key="section.key" class="plugin-vendor-section">
         <!-- 厂商级折叠头 -->
         <div
-          class="group flex cursor-pointer select-none items-center gap-2 rounded-md px-2 py-1.5 hover:bg-[var(--c-surface-hover)]"
+          class="plugin-group-header group flex cursor-pointer select-none items-center gap-2 rounded-md px-2 py-2"
           @click="toggleVendor(section.key)"
         >
           <ChevronRight
@@ -942,7 +940,7 @@ onActivated(() => {
           <div v-for="group in section.groups" :key="group.key">
             <!-- 插件级折叠头 -->
             <div
-              class="flex cursor-pointer select-none items-center gap-2 rounded-md px-2 py-1.5 hover:bg-[var(--c-surface-hover)]"
+              class="plugin-group-header flex cursor-pointer select-none items-center gap-2 rounded-md px-2 py-2"
               @click="toggleGroup(group.key)"
             >
               <ChevronRight
@@ -1318,8 +1316,34 @@ onActivated(() => {
 
 <style scoped>
 /* 厂商分区之间的分隔 */
+.plugin-vendor-section {
+  padding: 8px 10px;
+  border-radius: var(--radius-lg);
+  border: 1px solid var(--c-border);
+  background: var(--c-surface);
+  box-shadow: var(--shadow-sm);
+  transition:
+    border-color var(--dur-fast) var(--ease-out),
+    box-shadow var(--dur-base) var(--ease-out);
+}
+
+.plugin-vendor-section:hover {
+  border-color: color-mix(in srgb, var(--c-plugin, #8b5cf6) 22%, var(--c-border));
+}
+
 .plugin-vendor-section + .plugin-vendor-section {
-  margin-top: 14px;
+  margin-top: 12px;
+}
+
+/* 折叠头：hover 底色与图标轻微位移，让「整行可点」更明确 */
+.plugin-group-header {
+  transition:
+    background-color var(--dur-fast) var(--ease-out),
+    color var(--dur-fast) var(--ease-out);
+}
+
+.plugin-group-header:hover {
+  background: var(--c-surface-hover);
 }
 
 /* 厂商内容区的层级引导线 */
@@ -1328,13 +1352,18 @@ onActivated(() => {
 }
 
 .plugin-skill-card {
-  border-radius: 8px;
+  border-radius: var(--radius-md);
   border: 1px solid var(--c-border, rgba(139, 92, 246, 0.25));
   background: var(--c-plugin-light, rgba(139, 92, 246, 0.05));
-  transition: box-shadow 0.15s ease, border-color 0.15s ease;
+  transition:
+    box-shadow var(--dur-base) var(--ease-out),
+    border-color var(--dur-fast) var(--ease-out),
+    transform var(--dur-base) var(--ease-out);
 }
 
 .plugin-skill-card:hover {
+  transform: translateY(-1px);
+  box-shadow: var(--shadow-sm);
   border-color: var(--c-plugin, #8b5cf6);
   box-shadow: 0 2px 8px rgba(139, 92, 246, 0.1);
 }

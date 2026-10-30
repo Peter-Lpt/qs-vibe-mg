@@ -106,66 +106,49 @@ async function handleTitlebarMouseDown(event: MouseEvent) {
       </div>
     </div>
 
-    <!-- 关闭行为选择对话框 -->
+    <!-- 关闭行为选择对话框（复用全局 modal 语义，与其它弹窗视觉一致） -->
     <Teleport to="body">
-      <div
-        v-if="showCloseDialog"
-        class="dialog-overlay"
-        @click.self="cancelDialog"
-      >
-        <div class="dialog-content" style="background: var(--c-surface); border: 1px solid var(--c-border);">
-          <h3 class="text-sm font-semibold mb-3" style="color: var(--c-text-strong);">
-            {{ t('app.close_dialog_title') }}
-          </h3>
-          <p class="text-xs mb-4" style="color: var(--c-text-secondary);">
-            {{ t('app.close_dialog_message') }}
-          </p>
-          <div class="flex flex-col gap-2 mb-4">
-            <button
-              class="dialog-button primary"
-              @click="handleDialogChoice('minimize_to_tray')"
-            >
-              <Minimize2 :size="14" class="mr-2" />
-              {{ t('app.minimize_to_tray') }}
-            </button>
-            <button
-              class="dialog-button secondary"
-              @click="handleDialogChoice('close')"
-            >
-              <X :size="14" class="mr-2" />
-              {{ t('app.close_app') }}
-            </button>
+      <Transition name="fade">
+        <div
+          v-if="showCloseDialog"
+          class="modal-backdrop fixed inset-0 z-50 flex items-center justify-center p-4"
+          @click.self="cancelDialog"
+        >
+          <div class="modal-shell w-full max-w-[400px] p-5" style="background: var(--c-surface);">
+            <h3 class="text-sm font-semibold mb-3" style="color: var(--c-text-strong);">
+              {{ t('app.close_dialog_title') }}
+            </h3>
+            <p class="text-xs mb-4" style="color: var(--c-text-secondary);">
+              {{ t('app.close_dialog_message') }}
+            </p>
+            <div class="flex flex-col gap-2 mb-4">
+              <button
+                class="dialog-button primary"
+                @click="handleDialogChoice('minimize_to_tray')"
+              >
+                <Minimize2 :size="14" class="mr-2" />
+                {{ t('app.minimize_to_tray') }}
+              </button>
+              <button
+                class="dialog-button secondary"
+                @click="handleDialogChoice('close')"
+              >
+                <X :size="14" class="mr-2" />
+                {{ t('app.close_app') }}
+              </button>
+            </div>
+            <label class="flex items-center gap-2 text-xs cursor-pointer" style="color: var(--c-text-secondary);">
+              <input v-model="rememberChoice" type="checkbox" class="rounded" />
+              {{ t('app.remember_choice') }}
+            </label>
           </div>
-          <label class="flex items-center gap-2 text-xs cursor-pointer" style="color: var(--c-text-secondary);">
-            <input v-model="rememberChoice" type="checkbox" class="rounded" />
-            {{ t('app.remember_choice') }}
-          </label>
         </div>
-      </div>
+      </Transition>
     </Teleport>
   </div>
 </template>
 
 <style scoped>
-.dialog-overlay {
-  position: fixed;
-  inset: 0;
-  z-index: 50; /* L9：与全局 modal-backdrop(z-50) 同层；toast(100) 在其上 */
-  display: flex;
-  align-items: center;
-  justify-content: center;
-  background: rgba(0, 0, 0, 0.5);
-  backdrop-filter: blur(4px);
-}
-
-.dialog-content {
-  border-radius: 12px;
-  padding: 20px;
-  min-width: 300px;
-  max-width: 400px;
-  box-shadow: 0 20px 60px rgba(0, 0, 0, 0.3);
-}
-
 .dialog-button {
   display: flex;
   align-items: center;
@@ -176,16 +159,24 @@ async function handleTitlebarMouseDown(event: MouseEvent) {
   font-size: 13px;
   font-weight: 500;
   cursor: pointer;
-  transition: all 0.15s ease;
+  transition:
+    background-color var(--dur-fast) var(--ease-out),
+    box-shadow var(--dur-fast) var(--ease-out),
+    transform var(--dur-fast) var(--ease-out);
+}
+
+.dialog-button:active {
+  transform: scale(0.985);
 }
 
 .dialog-button.primary {
   background: var(--c-primary);
-  color: white;
+  color: #fff;
+  box-shadow: 0 1px 2px rgba(15, 23, 42, 0.18);
 }
 
 .dialog-button.primary:hover {
-  opacity: 0.9;
+  background: var(--c-primary-hover);
 }
 
 .dialog-button.secondary {

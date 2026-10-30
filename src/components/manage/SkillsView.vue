@@ -508,8 +508,13 @@ onUnmounted(() => {
           >
             {{ displaySkills.length }}/{{ totalSkills }}
           </span>
-          <span class="hidden text-[11px] lg:inline" style="color: var(--c-text-secondary);">
-            {{ t("manage.workspace_hint") }}
+          <span
+            class="hidden h-4 w-4 shrink-0 items-center justify-center rounded-full lg:inline-flex"
+            style="color: var(--c-text-tertiary); cursor: help;"
+            :title="t('manage.workspace_hint')"
+            :aria-label="t('manage.workspace_hint')"
+          >
+            <Info :size="12" />
           </span>
         </div>
 
@@ -948,42 +953,70 @@ onUnmounted(() => {
 }
 
 .stats-overview__item {
+  position: relative;
   flex: 1;
   display: flex;
   flex-direction: column;
   align-items: center;
   justify-content: center;
-  gap: 4px;
-  min-height: 54px;
+  gap: 3px;
+  min-height: 58px;
   cursor: pointer;
   background: none;
   border: 1px solid transparent;
   padding: 4px 0;
   border-radius: var(--radius-md);
-  transition: background 0.15s ease, border-color 0.15s ease;
+  transition:
+    background-color var(--dur-fast) var(--ease-out),
+    border-color var(--dur-fast) var(--ease-out),
+    box-shadow var(--dur-base) var(--ease-out),
+    transform var(--dur-base) var(--ease-out);
 }
 
 .stats-overview__item:hover {
   background: var(--c-surface-hover);
+  transform: translateY(-1px);
 }
 
+/* 激活态：淡主色底 + 柔和描边 + 轻投影。
+   此前是「渐变底 + 顶部 inset 2px 主色条」，边框与内条叠成双层描边，看起来发脏。 */
 .stats-overview__item--active {
+  /* 与主题边框混色：透明混色在深色主题下会变成一圈「更黑的描边」 */
   border-color: color-mix(in srgb, var(--c-primary) 26%, var(--c-border));
-  background: var(--c-primary-light);
+  background: color-mix(in srgb, var(--c-primary) 6%, var(--c-surface));
+  box-shadow: var(--shadow-sm);
 }
+
+.stats-overview__item--active:hover {
+  background: color-mix(in srgb, var(--c-primary) 9%, var(--c-surface));
+  transform: none;
+}
+
+.stats-overview__item--active .stats-overview__label {
+  color: color-mix(in srgb, var(--c-primary) 82%, var(--c-text-secondary));
+  font-weight: 600;
+}
+
 
 .stats-overview__value {
-  font-size: 18px;
-  font-weight: 600;
-  line-height: 1.2;
+  font-size: 19px;
+  font-weight: 650;
+  line-height: 1.15;
+  letter-spacing: -0.01em;
   color: var(--c-text-strong);
 }
 
 .stats-overview__label {
   display: inline-flex;
   align-items: center;
-  font-size: 10px;
+  font-size: 10.5px;
+  letter-spacing: 0.01em;
   color: var(--c-text-tertiary);
   white-space: nowrap;
+  transition: color var(--dur-fast) var(--ease-out);
+}
+
+.stats-overview__item--active .stats-overview__label {
+  color: color-mix(in srgb, var(--c-primary) 62%, var(--c-text-secondary));
 }
 </style>

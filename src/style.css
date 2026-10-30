@@ -47,6 +47,15 @@
   --shadow-overlay: 0 24px 64px rgba(15, 23, 42, 0.22);
   --dur-fast: 150ms;
   --dur-base: 200ms;
+  --dur-slow: 320ms;
+  /* 缓动 token：统一全站曲线，避免各处手写 ease / linear 造成观感不一致 */
+  --ease-out: cubic-bezier(0.22, 1, 0.36, 1);
+  --ease-in-out: cubic-bezier(0.4, 0, 0.2, 1);
+  --ease-emphasis: cubic-bezier(0.34, 1.4, 0.64, 1);
+  /* 悬浮抬升阴影：比 shadow-md 更收敛，专供可交互卡片/行 */
+  --shadow-hover: 0 8px 22px rgba(15, 23, 42, 0.08);
+  /* 前景装饰色（顶部高光/渐变条），随主题切换 */
+  --c-accent-sheen: rgba(36, 87, 214, 0.08);
   /* 内阴影高光（1px 顶部玻璃光）——随主题切换，避免暗色下残留亮色线条 */
   --inset-glow: rgba(255, 255, 255, 0.6);
 }
@@ -84,6 +93,8 @@
   --shadow-pop: 0 12px 32px rgba(0, 0, 0, 0.5);
   --shadow-overlay: 0 24px 64px rgba(0, 0, 0, 0.6);
   --inset-glow: rgba(255, 255, 255, 0.07);
+  --shadow-hover: 0 10px 26px rgba(0, 0, 0, 0.42);
+  --c-accent-sheen: rgba(106, 160, 255, 0.1);
 }
 
 html,
@@ -187,11 +198,17 @@ body {
   color: var(--c-text-secondary);
   background: transparent;
   cursor: pointer;
-  transition: background 0.15s ease, color 0.15s ease, transform 0.15s ease;
+  transition:
+    background var(--dur-fast) var(--ease-out),
+    color var(--dur-fast) var(--ease-out),
+    transform var(--dur-fast) var(--ease-out);
 }
 .icon-button:hover {
   background: var(--c-surface-hover);
   color: var(--c-text);
+}
+.icon-button:active:not(:disabled) {
+  transform: scale(0.94);
 }
 
 .titlebar-divider {
@@ -211,11 +228,17 @@ body {
   color: var(--c-text-secondary);
   background: transparent;
   cursor: pointer;
-  transition: background 0.15s ease, color 0.15s ease;
+  transition:
+    background var(--dur-fast) var(--ease-out),
+    color var(--dur-fast) var(--ease-out),
+    transform var(--dur-fast) var(--ease-out);
 }
 .window-button:hover {
   background: var(--c-surface-hover);
   color: var(--c-text);
+}
+.window-button:active:not(:disabled) {
+  transform: scale(0.96);
 }
 .window-button-close:hover {
   background: var(--c-danger);
@@ -228,7 +251,7 @@ body {
 
 .modal-backdrop {
   background: color-mix(in srgb, #0f172a 48%, transparent);
-  backdrop-filter: blur(3px);
+  backdrop-filter: blur(6px) saturate(1.05);
 }
 
 .modal-shell {
@@ -238,6 +261,7 @@ body {
   border-radius: var(--radius-lg);
   background: var(--c-surface-raised);
   box-shadow: var(--shadow-lg);
+  animation: modal-in var(--dur-base) var(--ease-out) both;
 }
 
 .modal-header {
@@ -899,11 +923,15 @@ body {
 .skill-row-shell {
   border-radius: 12px;
   overflow: hidden;
-  transition: border-color 0.15s ease, box-shadow 0.15s ease, transform 0.15s ease;
+  transition:
+    border-color var(--dur-fast) var(--ease-out),
+    box-shadow var(--dur-base) var(--ease-out),
+    transform var(--dur-base) var(--ease-out),
+    background-color var(--dur-fast) var(--ease-out);
 }
 .skill-row-shell:hover {
-  border-color: color-mix(in srgb, var(--c-primary) 42%, var(--c-border));
-  box-shadow: var(--shadow-md);
+  border-color: color-mix(in srgb, var(--c-primary) 40%, var(--c-border));
+  box-shadow: var(--shadow-hover);
   transform: translateY(-1px);
 }
 
@@ -1804,12 +1832,32 @@ input:focus, textarea:focus, select:focus {
   border: 1px solid var(--c-border);
   background: var(--c-surface);
   color: var(--c-text);
-  box-shadow: 0 2px 8px rgba(0, 0, 0, 0.12);
-  transition: background 0.15s, box-shadow 0.15s;
+  box-shadow: var(--shadow-md);
+  transition:
+    background var(--dur-fast) var(--ease-out),
+    box-shadow var(--dur-base) var(--ease-out),
+    transform var(--dur-base) var(--ease-out);
 }
 .scroll-to-top-btn:hover {
   background: var(--c-surface-hover);
-  box-shadow: 0 4px 12px rgba(0, 0, 0, 0.18);
+  box-shadow: var(--shadow-hover);
+  transform: translateY(-2px);
+}
+.scroll-to-top-btn:active {
+  transform: translateY(0) scale(0.96);
+}
+
+/* 出现/消失：轻微放大 + 上浮，避免「凭空弹出」 */
+.scroll-top-enter-active,
+.scroll-top-leave-active {
+  transition:
+    opacity var(--dur-base) var(--ease-out),
+    transform var(--dur-base) var(--ease-out);
+}
+.scroll-top-enter-from,
+.scroll-top-leave-to {
+  opacity: 0;
+  transform: translateY(10px) scale(0.9);
 }
 
 /* ── Drawer（详情抽屉） ── */
@@ -1838,7 +1886,7 @@ input:focus, textarea:focus, select:focus {
 
 .drawer-enter-active,
 .drawer-leave-active {
-  transition: transform var(--dur-base) ease;
+  transition: transform var(--dur-base) var(--ease-out);
 }
 
 .drawer-enter-from,
@@ -1848,7 +1896,7 @@ input:focus, textarea:focus, select:focus {
 
 .drawer-fade-enter-active,
 .drawer-fade-leave-active {
-  transition: opacity var(--dur-base) ease;
+  transition: opacity var(--dur-base) var(--ease-out);
 }
 
 .drawer-fade-enter-from,
@@ -1861,7 +1909,132 @@ input:focus, textarea:focus, select:focus {
   font-variant-numeric: tabular-nums;
 }
 
+/* ── 视觉与动效基元（统一曲线/时序，避免各处手写） ── */
+
+@keyframes modal-in {
+  from {
+    opacity: 0;
+    transform: translateY(10px) scale(0.975);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0) scale(1);
+  }
+}
+
+@keyframes rise-in {
+  from {
+    opacity: 0;
+    transform: translateY(6px);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0);
+  }
+}
+
+@keyframes shimmer-sweep {
+  from {
+    transform: translateX(-100%);
+  }
+  to {
+    transform: translateX(100%);
+  }
+}
+
+/* 骨架屏：统一扫光，替代纯明暗闪烁（更接近真实加载观感） */
+.skeleton-shimmer {
+  position: relative;
+  overflow: hidden;
+  background: color-mix(in srgb, var(--c-text-tertiary) 13%, var(--c-surface));
+}
+.skeleton-shimmer::after {
+  content: "";
+  position: absolute;
+  inset: 0;
+  background: linear-gradient(
+    100deg,
+    transparent 18%,
+    color-mix(in srgb, var(--c-surface) 78%, transparent) 50%,
+    transparent 82%
+  );
+  transform: translateX(-100%);
+  animation: shimmer-sweep 1.5s var(--ease-in-out) infinite;
+}
+
+/* 轻入场：面板/卡片/列表块按需错峰（--delay 由模板给） */
+.rise-in {
+  animation: rise-in var(--dur-base) var(--ease-out) both;
+  animation-delay: var(--delay, 0ms);
+}
+
+/* 可按压控件统一回弹（transform 不触发重排，窄幅缩放即可） */
+.pressable:active:not(:disabled) {
+  transform: scale(0.98);
+}
+
+/* 主表面顶部柔光：让大面积白底不再「一块死白」 */
+.workspace-hero {
+  position: relative;
+  overflow: hidden;
+  background:
+    linear-gradient(
+        180deg,
+        color-mix(in srgb, var(--c-primary) 6%, var(--c-surface)) 0%,
+        var(--c-surface) 64%
+      )
+      border-box,
+    var(--c-surface);
+  box-shadow: var(--shadow-sm), inset 0 1px 0 var(--inset-glow);
+}
+
+.workspace-panel {
+  box-shadow: var(--shadow-sm), inset 0 1px 0 var(--inset-glow);
+}
+
+/* 内容区平滑滚动：展开行/回到顶部不再瞬移 */
+.app-shell-content {
+  scroll-behavior: smooth;
+}
+
+/* 筛选芯片统一时序（原为浏览器默认 0s/all） */
+.filter-chip {
+  transition:
+    background-color var(--dur-fast) var(--ease-out),
+    border-color var(--dur-fast) var(--ease-out),
+    color var(--dur-fast) var(--ease-out),
+    box-shadow var(--dur-fast) var(--ease-out);
+}
+.filter-chip:hover:not(:disabled) {
+  box-shadow: var(--shadow-sm);
+}
+.filter-chip:active:not(:disabled) {
+  transform: scale(0.97);
+}
+
+/* 空态图标：柔光底环，避免 52px 方块孤零零 */
+.manage-empty-icon {
+  position: relative;
+  background: color-mix(in srgb, var(--c-primary) 8%, var(--c-surface));
+  box-shadow:
+    0 0 0 6px color-mix(in srgb, var(--c-primary) 4%, transparent),
+    inset 0 1px 0 var(--inset-glow);
+  animation: rise-in var(--dur-slow) var(--ease-out) both;
+}
+
 /* ── 减少动态效果偏好 ── */
+/* 主题切换过渡（app.ts 在切换瞬间挂 280ms 的 .theme-switching） */
+html.theme-switching,
+html.theme-switching *,
+html.theme-switching *::before,
+html.theme-switching *::after {
+  transition:
+    background-color var(--dur-base) var(--ease-in-out),
+    color var(--dur-base) var(--ease-in-out),
+    border-color var(--dur-base) var(--ease-in-out),
+    box-shadow var(--dur-base) var(--ease-in-out) !important;
+}
+
 @media (prefers-reduced-motion: reduce) {
   *,
   *::before,

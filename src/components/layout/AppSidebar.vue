@@ -116,17 +116,6 @@ function onLibraryViewSelect(view: SmartViewDef) {
   emit("select", view.id);
 }
 
-function itemStyle(view: SmartViewDef) {
-  if (isActive(view)) {
-    return {
-      background: "var(--c-primary-light)",
-      color: "var(--c-primary)",
-      boxShadow: "inset 3px 0 0 var(--c-primary)",
-    };
-  }
-  return { color: "var(--c-text-secondary)" };
-}
-
 // 品牌区兼作窗口拖拽区（双击最大化）
 async function handleBrandMouseDown(event: MouseEvent) {
   if (event.button !== 0) return;
@@ -182,6 +171,79 @@ function handleFilterKeydown(e: KeyboardEvent) {
 </script>
 
 <style scoped>
+.nav-item {
+  position: relative;
+  border-radius: var(--radius-md);
+  color: var(--c-text-secondary);
+  transition:
+    background-color var(--dur-fast) var(--ease-out),
+    color var(--dur-fast) var(--ease-out);
+}
+
+/* 激活态左侧短竖条：用伪元素做圆角胶囊，切换时从缩放/淡入过渡（原为内联 boxShadow 硬切） */
+.nav-item::before {
+  content: "";
+  position: absolute;
+  left: 0;
+  top: 18%;
+  bottom: 18%;
+  width: 3px;
+  border-radius: 0 3px 3px 0;
+  background: var(--nav-accent, var(--c-primary));
+  opacity: 0;
+  transform: scaleY(0.35);
+  transition:
+    opacity var(--dur-fast) var(--ease-out),
+    transform var(--dur-base) var(--ease-out);
+}
+
+.nav-item:hover:not(.is-active) {
+  background: var(--c-surface-hover);
+  color: var(--c-text);
+}
+
+.nav-item.is-active {
+  background: var(--nav-active-bg, var(--c-primary-light));
+  color: var(--nav-accent, var(--c-primary));
+  font-weight: 600;
+}
+
+.nav-item.is-active::before {
+  opacity: 1;
+  transform: scaleY(1);
+}
+
+.nav-item--plugin {
+  --nav-accent: var(--c-plugin, #8b5cf6);
+  --nav-active-bg: var(--c-plugin-light, rgba(139, 92, 246, 0.15));
+}
+
+.nav-count {
+  color: var(--c-text-tertiary);
+  font-variant-numeric: tabular-nums;
+  transition: color var(--dur-fast) var(--ease-out);
+}
+
+.nav-item.is-active .nav-count {
+  color: inherit;
+  opacity: 0.75;
+}
+
+.nav-badge {
+  background: var(--c-warning);
+  color: #fff;
+  font-variant-numeric: tabular-nums;
+}
+
+.sidebar-section-label {
+  padding: 0 8px 6px;
+  font-size: 10px;
+  font-weight: 600;
+  letter-spacing: 0.09em;
+  text-transform: uppercase;
+  color: var(--c-text-tertiary);
+}
+
 .sidebar-chip {
   display: inline-flex;
   align-items: center;
@@ -191,7 +253,10 @@ function handleFilterKeydown(e: KeyboardEvent) {
   font-size: 11px;
   line-height: 18px;
   cursor: pointer;
-  transition: all 0.15s ease;
+  transition:
+    background-color var(--dur-fast) var(--ease-out),
+    color var(--dur-fast) var(--ease-out),
+    box-shadow var(--dur-fast) var(--ease-out);
   background: var(--c-surface-hover);
   color: var(--c-text-secondary);
   border: none;
@@ -269,7 +334,7 @@ function handleFilterKeydown(e: KeyboardEvent) {
       style="background: var(--c-surface); border-color: var(--c-border);"
       aria-label="views"
     >
-      <div class="px-2 pb-1.5 text-[11px] font-semibold uppercase tracking-wide" style="color: var(--c-text-tertiary);">
+      <div class="sidebar-section-label">
         {{ t("sidebar.skills_library") }}
       </div>
 
@@ -277,8 +342,8 @@ function handleFilterKeydown(e: KeyboardEvent) {
         v-for="view in libraryViews"
         :key="view.id"
         type="button"
-        class="flex items-center gap-2 rounded-md px-2.5 py-1.5 text-xs cursor-pointer transition-colors hover:bg-[var(--c-surface-hover)]"
-        :style="itemStyle(view)"
+        class="nav-item flex items-center gap-2 px-2.5 py-1.5 text-xs cursor-pointer"
+        :class="{ 'is-active': isActive(view) }"
         :aria-current="isActive(view) ? 'page' : undefined"
         @click="onLibraryViewSelect(view)"
       >
@@ -286,46 +351,37 @@ function handleFilterKeydown(e: KeyboardEvent) {
         <span class="flex-1 truncate text-left">{{ t(view.labelKey) }}</span>
         <span
           v-if="view.showBadge && counts[view.id] > 0"
-          class="min-w-4.5 rounded-full px-1 text-center text-[10px] leading-3.5"
-          style="background: var(--c-warning); color: white;"
+          class="nav-badge min-w-4.5 rounded-full px-1 text-center text-[10px] leading-3.5"
         >{{ counts[view.id] }}</span>
-        <span v-else class="text-[11px]" style="color: var(--c-text-tertiary);">{{ counts[view.id] }}</span>
+        <span v-else class="nav-count text-[11px]">{{ counts[view.id] }}</span>
       </button>
 
-      <div class="px-2 pb-1.5 pt-5 text-[11px] font-semibold uppercase tracking-wide" style="color: var(--c-text-tertiary);">
+      <div class="sidebar-section-label pt-5">
         {{ t("sidebar.section_source") }}
       </div>
 
       <button
         v-if="pluginView"
         type="button"
-        class="flex items-center gap-2 rounded-md px-2.5 py-1.5 text-xs cursor-pointer transition-colors hover:bg-[var(--c-surface-hover)]"
-        :style="
-          isActive(pluginView)
-            ? { background: 'var(--c-plugin-light, rgba(139, 92, 246, 0.15))', color: 'var(--c-plugin, #8b5cf6)', boxShadow: 'inset 3px 0 0 var(--c-plugin, #8b5cf6)' }
-            : { color: 'var(--c-text-secondary)' }
-        "
+        class="nav-item nav-item--plugin flex items-center gap-2 px-2.5 py-1.5 text-xs cursor-pointer"
+        :class="{ 'is-active': isActive(pluginView) }"
         :aria-current="isActive(pluginView) ? 'page' : undefined"
         @click="emit('select', pluginView.id)"
       >
         <component :is="pluginView.icon" :size="14" class="shrink-0" />
         <span class="flex-1 truncate text-left">{{ t(pluginView.labelKey) }}</span>
-        <span class="text-[11px]" style="color: var(--c-text-tertiary);">{{ counts[pluginView.id] }}</span>
+        <span class="nav-count text-[11px]">{{ counts[pluginView.id] }}</span>
       </button>
 
       <!-- v0.4：项目分组（D5/D9 上下文切换器）；无项目根不渲染 -->
       <template v-if="showProjectGroup">
-        <div class="px-2 pb-1.5 pt-5 text-[11px] font-semibold uppercase tracking-wide" style="color: var(--c-text-tertiary);">
+        <div class="sidebar-section-label pt-5">
           {{ t("projects.group") }}
         </div>
         <button
           type="button"
-          class="flex items-center gap-2 rounded-md px-2.5 py-1.5 text-xs cursor-pointer transition-colors hover:bg-[var(--c-surface-hover)]"
-          :style="
-            appStore.scopeContext === 'global'
-              ? { background: 'var(--c-primary-light)', color: 'var(--c-primary)', boxShadow: 'inset 3px 0 0 var(--c-primary)' }
-              : { color: 'var(--c-text-secondary)' }
-          "
+          class="nav-item flex items-center gap-2 px-2.5 py-1.5 text-xs cursor-pointer"
+          :class="{ 'is-active': appStore.scopeContext === 'global' }"
           :title="t('projects.globalHint')"
           @click="selectGlobalScope"
         >
@@ -336,18 +392,14 @@ function handleFilterKeydown(e: KeyboardEvent) {
           v-for="root in projectRoots"
           :key="root"
           type="button"
-          class="flex items-center gap-2 rounded-md px-2.5 py-1.5 text-xs cursor-pointer transition-colors hover:bg-[var(--c-surface-hover)]"
-          :style="
-            appStore.isProjectScope && appStore.scopeRoot === root
-              ? { background: 'var(--c-primary-light)', color: 'var(--c-primary)', boxShadow: 'inset 3px 0 0 var(--c-primary)' }
-              : { color: 'var(--c-text-secondary)' }
-          "
+          class="nav-item flex items-center gap-2 px-2.5 py-1.5 text-xs cursor-pointer"
+          :class="{ 'is-active': appStore.isProjectScope && appStore.scopeRoot === root }"
           :title="root"
           @click="selectProjectScope(root)"
         >
           <Folder :size="14" class="shrink-0" />
           <span class="flex-1 truncate text-left">{{ rootDisplayName(root) }}</span>
-          <span class="text-[11px]" style="color: var(--c-text-tertiary);">{{ projectSkillCounts.get(root) ?? 0 }}</span>
+          <span class="nav-count text-[11px]">{{ projectSkillCounts.get(root) ?? 0 }}</span>
         </button>
       </template>
 

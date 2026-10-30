@@ -86,37 +86,149 @@ function handleGroupClick(group: (typeof groups.value)[number]) {
 </script>
 
 <template>
-  <div
-    v-if="groups.length > 0"
-    class="rounded-lg border p-2.5"
-    style="border-color: var(--c-border-subtle); background: var(--c-bg);"
-  >
-    <div class="mb-2 flex items-center gap-2">
-      <CircleAlert :size="14" style="color: var(--c-warning);" />
-      <span class="text-xs font-semibold" style="color: var(--c-text-strong);">
-        {{ t("manage.repair_title") }}
+  <div v-if="groups.length > 0" class="repair-panel">
+    <div class="repair-panel__head">
+      <span class="repair-panel__head-icon">
+        <CircleAlert :size="13" />
       </span>
-      <span class="truncate text-[11px]" style="color: var(--c-text-secondary);">
+      <span class="repair-panel__title">{{ t("manage.repair_title") }}</span>
+      <span class="repair-panel__summary num">
         {{ totalIssueSkills }} {{ t("manage.repair_groups") }}
       </span>
     </div>
-    <div
-      class="grid grid-cols-1 gap-1.5 sm:grid-cols-2"
-    >
+    <div class="repair-grid">
       <button
         v-for="group in groups"
         :key="group.id"
         type="button"
-        class="rounded-md border px-2.5 py-2 text-left cursor-pointer transition-colors hover:bg-[var(--c-surface-hover)]"
-        style="border-color: var(--c-border-subtle);"
+        class="repair-chip"
+        :style="{ '--chip-accent': group.color }"
         @click="handleGroupClick(group)"
       >
-        <div class="flex items-center gap-2">
-          <component :is="group.icon" :size="13" :style="{ color: group.color }" />
-          <span class="truncate text-[10px] font-medium" style="color: var(--c-text);">{{ group.label }}</span>
-          <span class="ml-auto text-[11px]" :style="{ color: group.color }">{{ group.skills.length }}</span>
-        </div>
+        <component :is="group.icon" :size="14" class="repair-chip__icon" />
+        <span class="repair-chip__label">{{ group.label }}</span>
+        <span class="repair-chip__count num">{{ group.skills.length }}</span>
       </button>
     </div>
   </div>
 </template>
+
+<style scoped>
+.repair-panel {
+  padding: 10px 12px 12px;
+  border-radius: var(--radius-lg);
+  border: 1px solid var(--c-border-subtle);
+  background: var(--c-surface);
+  box-shadow: var(--shadow-sm);
+}
+
+.repair-panel__head {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin-bottom: 9px;
+}
+
+.repair-panel__head-icon {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 22px;
+  height: 22px;
+  border-radius: 50%;
+  color: var(--c-warning);
+  background: color-mix(in srgb, var(--c-warning) 12%, transparent);
+}
+
+.repair-panel__title {
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--c-text-strong);
+}
+
+.repair-panel__summary {
+  font-size: 11px;
+  color: var(--c-text-secondary);
+}
+
+.repair-grid {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+
+/* 每个分组一个「带左侧色条的小卡片」，比原来只有左标签右数字的格子更能看出该修什么 */
+.repair-chip {
+  position: relative;
+  flex: 0 0 auto;
+  min-width: 164px;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-height: 38px;
+  padding: 6px 10px 6px 12px;
+  border-radius: var(--radius-md);
+  border: 1px solid var(--c-border-subtle);
+  background: var(--c-surface);
+  cursor: pointer;
+  text-align: left;
+  transition:
+    border-color var(--dur-fast) var(--ease-out),
+    background-color var(--dur-fast) var(--ease-out),
+    box-shadow var(--dur-base) var(--ease-out),
+    transform var(--dur-fast) var(--ease-out);
+}
+
+.repair-chip::before {
+  content: "";
+  position: absolute;
+  left: 0;
+  top: 20%;
+  bottom: 20%;
+  width: 3px;
+  border-radius: 0 3px 3px 0;
+  background: var(--chip-accent);
+  opacity: 0.85;
+  transition: top var(--dur-fast) var(--ease-out), bottom var(--dur-fast) var(--ease-out);
+}
+
+.repair-chip:hover {
+  border-color: color-mix(in srgb, var(--chip-accent) 34%, var(--c-border));
+  background: color-mix(in srgb, var(--chip-accent) 5%, var(--c-surface));
+  box-shadow: var(--shadow-sm);
+}
+
+.repair-chip:hover::before {
+  top: 8%;
+  bottom: 8%;
+}
+
+.repair-chip:active {
+  transform: scale(0.99);
+}
+
+.repair-chip__icon {
+  flex-shrink: 0;
+  color: var(--chip-accent);
+}
+
+.repair-chip__label {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-size: 11px;
+  font-weight: 500;
+  color: var(--c-text);
+}
+
+.repair-chip__count {
+  margin-left: auto;
+  padding: 1px 7px;
+  border-radius: 999px;
+  font-size: 11px;
+  font-weight: 600;
+  color: var(--chip-accent);
+  background: color-mix(in srgb, var(--chip-accent) 12%, transparent);
+}
+</style>

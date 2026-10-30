@@ -192,16 +192,14 @@ function handleSyncPlugin() {
     class="skill-row-shell relative"
     :style="{
       borderColor: skill.has_conflict
-        ? 'var(--c-warning)'
+        ? 'color-mix(in srgb, var(--c-warning) 62%, var(--c-border))'
         : skill.has_dangling
-          ? 'var(--c-danger)'
+          ? 'color-mix(in srgb, var(--c-danger) 62%, var(--c-border))'
           : skill.is_duplicate
-            ? 'var(--c-info)'
-            : selected
-              ? 'var(--c-primary)'
-              : isExpanded
-                ? 'var(--c-primary)'
-                : 'var(--c-border)',
+            ? 'color-mix(in srgb, var(--c-info) 62%, var(--c-border))'
+            : selected || isExpanded
+              ? 'color-mix(in srgb, var(--c-primary) 55%, var(--c-border))'
+              : 'var(--c-border)',
       background: selected ? 'var(--c-primary-light)' : undefined,
     }"
   >
@@ -342,11 +340,11 @@ function handleSyncPlugin() {
       </div>
 
       <!-- 行 2：描述（单行省略，弱化处理） -->
-      <div class="mt-1 pl-[26px]">
-        <p v-if="skill.description" class="truncate text-[10px] leading-4" style="color: var(--c-text-tertiary);">
+      <div class="mt-0.5 pl-[26px]">
+        <p v-if="skill.description" class="truncate text-[11px] leading-[1.45]" style="color: var(--c-text-secondary);">
           {{ skill.description }}
         </p>
-        <p v-else class="truncate text-[10px] italic opacity-70" style="color: var(--c-text-tertiary);">
+        <p v-else class="truncate text-[11px] italic leading-[1.45] opacity-70" style="color: var(--c-text-tertiary);">
           {{ t("manage.no_description") }}
         </p>
       </div>
@@ -418,7 +416,14 @@ function handleSyncPlugin() {
   align-items: center;
   justify-content: center;
   border-radius: var(--radius-sm);
-  transition: background 0.15s ease, color 0.15s ease;
+  transition:
+    background-color var(--dur-fast) var(--ease-out),
+    color var(--dur-fast) var(--ease-out),
+    transform var(--dur-fast) var(--ease-out);
+}
+
+.row-action:active {
+  transform: scale(0.92);
 }
 
 .row-action:hover {

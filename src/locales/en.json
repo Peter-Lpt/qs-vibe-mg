@@ -548,6 +548,7 @@
     "action_import_project_linked": "Imported + project linked",
     "action_unknown": "Unknown action",
     "action_delete_project_source": "Removed project source",
+    "action_remove_agent_copy": "Removed agent copy",
     "action_update": "Updated skill"
   },
   "errors": {},

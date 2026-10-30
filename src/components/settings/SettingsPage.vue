@@ -475,16 +475,19 @@ async function handleAutoCheckUpdatesChange(enabled: boolean) {
         <div class="settings-group-title">{{ t('settings.section_general') }}</div>
         <div class="space-y-4">
       <!-- 版本 -->
-      <section class="workspace-panel !p-3">
+      <section class="settings-card-row space-y-0">
         <div class="flex items-center justify-between gap-3">
           <div>
             <div class="text-xs font-medium" style="color: var(--c-text);">{{ t('settings.version_info') }}</div>
-            <div class="text-[11px] mt-1" style="color: var(--c-text-secondary);">{{ appVersion || t('app.version') }}</div>
           </div>
-          <span class="text-[11px] text-right max-w-[220px]" style="color: var(--c-text-secondary);">
-            {{ t('settings.update_manual_hint') }}
-          </span>
+          <span
+            class="version-badge num"
+            :title="t('settings.update_manual_hint')"
+          >v{{ appVersion || '—' }}</span>
         </div>
+        <p class="mt-2 text-[11px] leading-4" style="color: var(--c-text-tertiary);">
+          {{ t('settings.update_manual_hint') }}
+        </p>
         <label class="mt-3 flex items-center gap-2 cursor-pointer select-none">
           <input
             type="checkbox"
@@ -497,18 +500,14 @@ async function handleAutoCheckUpdatesChange(enabled: boolean) {
       </section>
 
       <!-- 主题 -->
-      <div>
+      <div class="settings-card-row">
         <label class="text-xs font-medium block mb-2" style="color: var(--c-text);">{{ t('settings.theme') }}</label>
-        <div class="flex gap-2">
+        <div class="option-group">
           <button
             v-for="th in themes"
             :key="th.value"
-            class="px-3 py-1.5 text-xs rounded-md border cursor-pointer transition-colors"
-            :style="{
-              background: appStore.theme === th.value ? 'var(--c-primary)' : 'var(--c-surface)',
-              color: appStore.theme === th.value ? 'white' : 'var(--c-text)',
-              borderColor: appStore.theme === th.value ? 'var(--c-primary)' : 'var(--c-border)',
-            }"
+            class="option-group__item"
+            :class="{ 'is-active': appStore.theme === th.value }"
             @click="handleThemeChange(th.value)"
           >
             {{ t(th.labelKey) }}
@@ -517,18 +516,14 @@ async function handleAutoCheckUpdatesChange(enabled: boolean) {
       </div>
 
       <!-- 语言 -->
-      <div>
+      <div class="settings-card-row">
         <label class="text-xs font-medium block mb-2" style="color: var(--c-text);">{{ t('settings.language') }}</label>
-        <div class="flex gap-2">
+        <div class="option-group">
           <button
             v-for="loc in locales"
             :key="loc.value"
-            class="px-3 py-1.5 text-xs rounded-md border cursor-pointer transition-colors"
-            :style="{
-              background: appStore.locale === loc.value ? 'var(--c-primary)' : 'var(--c-surface)',
-              color: appStore.locale === loc.value ? 'white' : 'var(--c-text)',
-              borderColor: appStore.locale === loc.value ? 'var(--c-primary)' : 'var(--c-border)',
-            }"
+            class="option-group__item"
+            :class="{ 'is-active': appStore.locale === loc.value }"
             @click="handleLocaleChange(loc.value)"
           >
             {{ loc.label }}
@@ -537,19 +532,15 @@ async function handleAutoCheckUpdatesChange(enabled: boolean) {
       </div>
 
       <!-- 关闭按钮行为 -->
-      <div>
+      <div class="settings-card-row">
         <label class="text-xs font-medium block mb-2" style="color: var(--c-text);">{{ t('settings.close_behavior') }}</label>
         <p class="text-[11px] mb-2" style="color: var(--c-text-secondary);">{{ t('settings.close_behavior_hint') }}</p>
-        <div class="flex gap-2">
+        <div class="option-group">
           <button
             v-for="opt in CLOSE_BEHAVIORS"
             :key="opt.value"
-            class="px-3 py-1.5 text-xs rounded-md border cursor-pointer transition-colors"
-            :style="{
-              background: closeBehavior === opt.value ? 'var(--c-primary)' : 'var(--c-surface)',
-              color: closeBehavior === opt.value ? 'white' : 'var(--c-text)',
-              borderColor: closeBehavior === opt.value ? 'var(--c-primary)' : 'var(--c-border)',
-            }"
+            class="option-group__item"
+            :class="{ 'is-active': closeBehavior === opt.value }"
             @click="setCloseBehavior(opt.value)"
           >
             {{ t(opt.labelKey) }}
@@ -565,33 +556,28 @@ async function handleAutoCheckUpdatesChange(enabled: boolean) {
         <div class="space-y-4">
 
       <!-- 技能库路径 -->
-      <div>
+      <div class="settings-card-row">
         <label class="text-xs font-medium block mb-2" style="color: var(--c-text);">{{ t('settings.vibe_skills_path') }}</label>
-        <p class="text-[11px] mb-2" style="color: var(--c-text-secondary);">{{ t('settings.vibe_skills_path_hint') }}</p>
-        <button
-          class="w-full px-3 py-2 text-xs rounded-md border cursor-pointer hover:opacity-80 text-left transition-colors"
-          style="border-color: var(--c-border); color: var(--c-text); background: var(--c-surface);"
-          @click="pickVibePath"
-        >
-          {{ t('settings.pick_vibe_path') }}
+        <button class="path-picker" @click="pickVibePath">
+          <FolderOpen :size="14" class="shrink-0" style="color: var(--c-text-secondary);" />
+          <span class="min-w-0 flex-1 truncate text-left">{{ t('settings.pick_vibe_path') }}</span>
+          <span class="path-picker__hint">{{ t('settings.vibe_skills_path_hint') }}</span>
         </button>
       </div>
 
       <!-- 项目根目录 -->
-      <div>
+      <div class="settings-card-row">
         <div class="flex items-center justify-between mb-2">
           <label class="text-xs font-medium" style="color: var(--c-text);">{{ t('settings.project_roots') }}</label>
           <div class="flex gap-2">
             <button
-              class="px-2.5 py-1 text-[11px] rounded-md border cursor-pointer hover:opacity-80 transition-colors"
-              style="border-color: var(--c-border); color: var(--c-text); background: var(--c-surface);"
+              class="mini-button"
               @click="addProjectRoot"
             >
               {{ t('settings.project_roots_pick') }}
             </button>
             <button
-              class="px-2.5 py-1 text-[11px] rounded-md border cursor-pointer hover:opacity-80 transition-colors"
-              style="border-color: var(--c-border); color: var(--c-text); background: var(--c-surface);"
+              class="mini-button"
               @click="showProjectRootsAdvanced = !showProjectRootsAdvanced"
             >
               {{ showProjectRootsAdvanced ? t('settings.project_roots_advanced_hide') : t('settings.project_roots_advanced_show') }}
@@ -603,7 +589,7 @@ async function handleAutoCheckUpdatesChange(enabled: boolean) {
           <div
             v-if="appStore.projectRootSuggestions.length > 0"
             class="rounded-md border p-2.5 space-y-2"
-            style="border-color: var(--c-border); background: var(--c-surface);"
+            style="border-color: var(--c-border); background: var(--c-surface-muted);"
           >
             <div class="text-[11px] font-medium" style="color: var(--c-text-secondary);">{{ t('settings.project_roots_suggestions') }}</div>
             <div
@@ -619,8 +605,7 @@ async function handleAutoCheckUpdatesChange(enabled: boolean) {
                 </div>
               </div>
               <button
-                class="px-2 py-1 rounded-md border cursor-pointer hover:opacity-80 shrink-0 transition-colors"
-                style="border-color: var(--c-border); color: var(--c-text); background: var(--c-surface);"
+                class="mini-button shrink-0"
                 @click="addSuggestedRoot(suggestion.path)"
               >
                 {{ t('settings.project_roots_add') }}
@@ -632,7 +617,7 @@ async function handleAutoCheckUpdatesChange(enabled: boolean) {
               v-for="root in projectRootsList"
               :key="root"
               class="rounded-md border px-3 py-2 text-[11px]"
-              style="border-color: var(--c-border); background: var(--c-surface); color: var(--c-text-secondary);"
+              style="border-color: var(--c-border); background: var(--c-surface-muted); color: var(--c-text-secondary);"
             >
               <div class="flex items-start justify-between gap-3">
                 <div class="min-w-0 flex-1">
@@ -744,8 +729,7 @@ async function handleAutoCheckUpdatesChange(enabled: boolean) {
           </div>
           <div class="flex gap-2 shrink-0">
             <button
-              class="px-2.5 py-1 text-[11px] rounded-md border cursor-pointer hover:opacity-80 transition-colors"
-              style="border-color: var(--c-border); color: var(--c-text); background: var(--c-surface);"
+              class="mini-button"
               @click="rescanAgents"
             >
               <RefreshCw :size="11" class="inline mr-1" />
@@ -913,15 +897,132 @@ async function handleAutoCheckUpdatesChange(enabled: boolean) {
 </template>
 
 <style scoped>
+.settings-card-row {
+  padding: 12px 14px;
+  border-radius: var(--radius-lg);
+  border: 1px solid var(--c-border);
+  background: var(--c-surface);
+  box-shadow: var(--shadow-sm);
+}
+
+.mini-button {
+  padding: 4px 10px;
+  border-radius: var(--radius-md);
+  border: 1px solid var(--c-border);
+  background: var(--c-surface);
+  color: var(--c-text);
+  font-size: 11px;
+  cursor: pointer;
+  transition:
+    background-color var(--dur-fast) var(--ease-out),
+    border-color var(--dur-fast) var(--ease-out),
+    box-shadow var(--dur-fast) var(--ease-out),
+    transform var(--dur-fast) var(--ease-out);
+}
+
+.mini-button:hover {
+  border-color: color-mix(in srgb, var(--c-primary) 30%, var(--c-border));
+  background: var(--c-surface-hover);
+}
+
+.mini-button:active {
+  transform: scale(0.98);
+}
+
 .settings-group-title {
   font-size: 11px;
   font-weight: 600;
-  text-transform: uppercase;
-  letter-spacing: 0.05em;
-  color: var(--c-text-tertiary);
+  letter-spacing: 0.06em;
+  color: var(--c-text-secondary);
   padding-bottom: 6px;
   border-bottom: 1px solid var(--c-border-subtle);
   margin-bottom: 10px;
+}
+
+.version-badge {
+  display: inline-flex;
+  align-items: center;
+  padding: 2px 8px;
+  border-radius: 999px;
+  font-size: 11px;
+  font-weight: 600;
+  color: var(--c-primary);
+  background: var(--c-primary-light);
+  border: 1px solid color-mix(in srgb, var(--c-primary) 20%, transparent);
+}
+
+/* 分段控件：主题/语言/关闭行为共用，替代三组各自为政的描边按钮 */
+.option-group {
+  display: inline-flex;
+  gap: 2px;
+  padding: 3px;
+  border-radius: 10px;
+  background: var(--c-surface-muted);
+  border: 1px solid var(--c-border-subtle);
+}
+
+.option-group__item {
+  padding: 5px 12px;
+  border-radius: 8px;
+  font-size: 12px;
+  line-height: 1.35;
+  cursor: pointer;
+  border: 1px solid transparent;
+  color: var(--c-text-secondary);
+  background: transparent;
+  transition:
+    background-color var(--dur-fast) var(--ease-out),
+    color var(--dur-fast) var(--ease-out),
+    border-color var(--dur-fast) var(--ease-out),
+    box-shadow var(--dur-fast) var(--ease-out);
+}
+
+.option-group__item:hover:not(.is-active) {
+  background: var(--c-surface-hover);
+  color: var(--c-text);
+}
+
+.option-group__item:active:not(.is-active) {
+  transform: scale(0.98);
+}
+
+.option-group__item.is-active {
+  background: var(--c-surface);
+  color: var(--c-primary);
+  font-weight: 600;
+  border-color: color-mix(in srgb, var(--c-primary) 24%, var(--c-border));
+  box-shadow: var(--shadow-sm);
+}
+
+/* 数据目录：看起来像可点击的动作行，而不是空格子输入框 */
+.path-picker {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  width: 100%;
+  padding: 8px 12px;
+  border-radius: var(--radius-md);
+  border: 1px solid var(--c-border);
+  background: var(--c-surface);
+  color: var(--c-text);
+  font-size: 12px;
+  cursor: pointer;
+  transition:
+    border-color var(--dur-fast) var(--ease-out),
+    background-color var(--dur-fast) var(--ease-out),
+    box-shadow var(--dur-fast) var(--ease-out);
+}
+
+.path-picker:hover {
+  border-color: color-mix(in srgb, var(--c-primary) 34%, var(--c-border));
+  background: var(--c-surface-hover);
+  box-shadow: var(--shadow-sm);
+}
+
+.path-picker .path-picker__hint {
+  font-size: 11px;
+  color: var(--c-text-tertiary);
+  white-space: nowrap;
 }
 
 .agent-group-title {

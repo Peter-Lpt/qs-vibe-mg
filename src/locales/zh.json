@@ -548,6 +548,7 @@
     "action_import_project_linked": "并入库（项目改链接）",
     "action_unknown": "未知操作",
     "action_delete_project_source": "删除项目来源",
+    "action_remove_agent_copy": "删除 Agent 本地副本",
     "action_update": "更新技能"
   },
   "errors": {},
