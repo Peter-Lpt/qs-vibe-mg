@@ -604,8 +604,15 @@ fn check_skill_update_for_origin(
         SOURCE_METHOD_NPX | SOURCE_METHOD_NPM => {
             check_npm_package_update(skill_id, origin, checked_at)
         }
+        // 一次检查要对插件缓存、库内、市场克隆三份目录算内容哈希（实机 25MB 技能
+        // custom-wps365-doc 无缓存时 4.8s），必须走哈希缓存；缓存落盘口径与
+        // list_skills 相同（.vibe-hash-cache.json），已扫过的目录直接命中。
         SOURCE_METHOD_MARKETPLACE => {
-            check_plugin_update(skill_id, origin, checked_at)
+            let vibe_dir = vibe_skills_dir()?;
+            let mut hash_cache = crate::utils::hash::load_hash_cache(&vibe_dir);
+            let result = check_plugin_update(skill_id, origin, checked_at, &mut hash_cache);
+            crate::utils::hash::save_hash_cache(&vibe_dir, &mut hash_cache);
+            result
         }
         _ => Ok(SkillUpdateCheck {
             skill_id: skill_id.to_string(),
@@ -1126,6 +1133,20 @@ fn is_plain_plugin_name(name: &str) -> bool {
         && !name.contains('\\')
 }
 
+/// 官方 CLI 配置根：尊重 `CLAUDE_CONFIG_DIR` / `CODEX_HOME` 重定向（测试注入与多配置并存）。
+/// 注意 `read_claude_enabled_plugins` 仍走 `dirs::home_dir`（历史问题），新代码一律用这里。
+fn claude_config_home() -> Option<PathBuf> {
+    std::env::var_os("CLAUDE_CONFIG_DIR")
+        .map(PathBuf::from)
+        .or_else(|| dirs::home_dir().map(|home| home.join(".claude")))
+}
+
+fn codex_config_home() -> Option<PathBuf> {
+    std::env::var_os("CODEX_HOME")
+        .map(PathBuf::from)
+        .or_else(|| dirs::home_dir().map(|home| home.join(".codex")))
+}
+
 /// 官方 CLI 维护的插件市场克隆根目录（`plugins/marketplaces/{市场}`，是个 git 仓库）。
 ///
 /// 结构：`{clone}/plugins/{plugin}/skills/{rel}` 与
@@ -1138,13 +1159,10 @@ fn marketplace_clone_root(vendor: &str, marketplace: &str) -> Option<PathBuf> {
     if !is_plain_plugin_name(marketplace) {
         return None;
     }
-    let home = match vendor {
-        "codex" => std::env::var_os("CODEX_HOME")
-            .map(PathBuf::from)
-            .or_else(|| dirs::home_dir().map(|h| h.join(".codex")))?,
-        _ => std::env::var_os("CLAUDE_CONFIG_DIR")
-            .map(PathBuf::from)
-            .or_else(|| dirs::home_dir().map(|h| h.join(".claude")))?,
+    let home = if vendor == "codex" {
+        codex_config_home()?
+    } else {
+        claude_config_home()?
     };
     // 官方注册表的 installLocation 优先：市场可能被克隆到任意位置
     if let Ok(raw) = fs::read_to_string(home.join("plugins").join("known_marketplaces.json")) {
@@ -1162,7 +1180,23 @@ fn marketplace_clone_root(vendor: &str, marketplace: &str) -> Option<PathBuf> {
         }
     }
     let fallback = home.join("plugins").join("marketplaces").join(marketplace);
-    fallback.is_dir().then_some(fallback)
+    if fallback.is_dir() {
+        return Some(fallback);
+    }
+    // Codex 的 git 市场快照落在 `{CODEX_HOME}/.tmp/marketplaces/{市场}`（官方实现细节，
+    // 不在 plugins/marketplaces 下），只查上面两处会让 codex 的 git 市场被判成「无克隆」，
+    // 前端第①步就报「未找到本地克隆」。只认 git 仓库（有 .git）：未完成的临时快照
+    // 不该被当成克隆去 pull。
+    if vendor == "codex" {
+        let tmp = home
+            .join(".tmp")
+            .join("marketplaces")
+            .join(marketplace);
+        if tmp.join(".git").exists() {
+            return Some(tmp);
+        }
+    }
+    None
 }
 
 /// 从库内溯源路径反解插件身份：`{...}/cache/{marketplace}/{plugin}/[{version}/]skills/{rel}`。
@@ -1316,10 +1350,13 @@ fn resolve_current_plugin_skill_path(origin_source_path: &Path) -> Result<std::p
 
 /// 检查 Plugin skill 是否有更新
 /// 将插件缓存「当前活跃版本」的内容哈希与中心库中的内容哈希比较。
+/// `hash_cache`：三份目录的哈希缓存（插件页一次检测要算几十次，无缓存时每次
+/// 重扫目录内容；大技能实机单次 4.8s）。
 fn check_plugin_update(
     skill_id: &str,
     origin: &crate::models::origin::SkillOrigin,
     checked_at: String,
+    hash_cache: &mut crate::utils::hash::HashCache,
 ) -> Result<SkillUpdateCheck, VibeError> {
     let method = origin.method.clone();
 
@@ -1354,13 +1391,13 @@ fn check_plugin_update(
     };
 
     // 计算 plugin cache 目录的内容哈希
-    let plugin_hash = crate::utils::hash::dir_hash(&plugin_dir);
+    let plugin_hash = crate::utils::hash::dir_hash_into(hash_cache, &plugin_dir);
 
     // 获取中心库中的内容哈希
     let vibe_dir = vibe_skills_dir()?;
     let skill_path = vibe_dir.join(skill_id);
     let library_hash = if skill_path.exists() {
-        crate::utils::hash::dir_hash(&skill_path)
+        crate::utils::hash::dir_hash_into(hash_cache, &skill_path)
     } else {
         String::new()
     };
@@ -1380,7 +1417,7 @@ fn check_plugin_update(
     let clone = plugin_clone_skill(Path::new(source_path));
     let clone_hash = clone
         .as_ref()
-        .map(|(dir, _)| crate::utils::hash::dir_hash(dir))
+        .map(|(dir, _)| crate::utils::hash::dir_hash_into(hash_cache, dir))
         .filter(|hash| !hash.is_empty());
     let library_matches_clone = clone_hash
         .as_deref()
@@ -1629,6 +1666,18 @@ fn update_plugin_skills_from_marketplace_sync(marketplace: String) -> Result<Vec
             continue;
         };
 
+        // F：只有「真的有更新」才值得快照+复制。插件市场行在当前活跃版本/克隆上
+        // 判一次即可——否则点一次「更新市场」会把每个已认领技能整目录快照进 trash
+        // 再原样复制一遍（实机 custom-wps365-doc 单技能 25MB）。
+        // 其它来源方法（git/命令）保持原行为：它们的更新成本在远端，不在本地复制。
+        if normalize_source_method(&library_origin.method) == SOURCE_METHOD_MARKETPLACE {
+            match check_skill_update_for_origin(&skill.id, &library_origin, datetime::chrono_now()) {
+                // 「无更新」是正常跳过；检测本身失败（Err）不阻断更新流程，按原行为继续
+                Ok(check) if !check.available => continue,
+                _ => {}
+            }
+        }
+
         // H5：批量市场更新同样先快照后记账，保证可撤销
         let pre_snapshot = if skill_path.is_dir() && !vibe_fs::is_link(&skill_path) {
             snapshot_pre_update(&vibe_dir, &skill_path, &skill.id).ok()
@@ -1672,6 +1721,11 @@ pub struct PluginMarketplaceSync {
     pub vendor: String,
     pub path: Option<String>,
     pub updated: bool,
+    /// 归一化后的同步结果（前端只把 "failed" 当失败，不再嗅探 message 文本）：
+    /// "updated" 拉到新提交 / "up_to_date" 已最新 / "skipped" 本地来源市场（无 git
+    /// 克隆可拉，不是失败）/ "failed" 拉取失败（原因见 message）。
+    /// 老后端无该字段时前端按 `updated` 兜底。
+    pub status: String,
     pub before_commit: Option<String>,
     pub after_commit: Option<String>,
     pub message: String,
@@ -1700,41 +1754,866 @@ fn sync_plugin_marketplace_sync(
     }
     let mut results = Vec::new();
     for vendor in ["claude", "codex"] {
-        let Some(root) = marketplace_clone_root(vendor, &marketplace) else {
-            continue;
-        };
-        let before_commit = git_output(&root, &["rev-parse", "--short", "HEAD"]);
-        let pull = git_pull_ff_only(&root);
-        let after_commit = git_output(&root, &["rev-parse", "--short", "HEAD"]);
-        let (updated, message) = match pull {
-            Ok(()) if before_commit == after_commit => (false, "已是最新".to_string()),
-            Ok(()) => (
-                true,
-                format!(
-                    "已更新 {} → {}",
-                    before_commit.clone().unwrap_or_default(),
-                    after_commit.clone().unwrap_or_default()
-                ),
-            ),
-            Err(error) => (false, format!("拉取失败：{}", error)),
-        };
-        results.push(PluginMarketplaceSync {
+        if let Some(root) = marketplace_clone_root(vendor, &marketplace) {
+            results.push(sync_marketplace_clone(vendor, &marketplace, &root));
+        }
+    }
+    if !results.is_empty() {
+        return Ok(results);
+    }
+    // 没有任何克隆：本地来源市场（Codex `source_type="local"` 指向本地目录）本来
+    // 就没有 git 克隆可拉。旧实现一律 Err，前端五步流程第①步记 firstFailure，
+    // 用户看到「未找到本地克隆」的误报。只要该厂商有该市场的记录就按「无需拉取」
+    // 返回 skipped；完全查无此市场才报错（保留原错误文案）。
+    if let Some(vendor) = ["claude", "codex"]
+        .into_iter()
+        .find(|vendor| vendor_has_marketplace(vendor, &marketplace))
+    {
+        return Ok(vec![PluginMarketplaceSync {
             marketplace: marketplace.clone(),
             vendor: vendor.to_string(),
-            path: Some(root.to_string_lossy().to_string()),
-            updated,
-            before_commit,
-            after_commit,
-            message,
-        });
+            path: None,
+            updated: false,
+            status: "skipped".to_string(),
+            before_commit: None,
+            after_commit: None,
+            message: "该市场为本地来源（无 git 克隆），无需拉取".to_string(),
+        }]);
     }
-    if results.is_empty() {
+    Err(VibeError::Path(format!(
+        "未找到市场「{}」的本地克隆（Claude: ~/.claude/plugins/marketplaces/{}）",
+        marketplace, marketplace
+    )))
+}
+
+/// 对单个厂商的市场克隆执行 `git pull --ff-only --no-rebase` 并把结果归入
+/// updated / up_to_date / failed 三态。
+fn sync_marketplace_clone(vendor: &str, marketplace: &str, root: &Path) -> PluginMarketplaceSync {
+    let before_commit = git_output(root, &["rev-parse", "--short", "HEAD"]);
+    let pull = git_pull_ff_only(root);
+    let after_commit = git_output(root, &["rev-parse", "--short", "HEAD"]);
+    let (updated, status, message) = match pull {
+        Ok(()) if before_commit == after_commit => (false, "up_to_date", "已是最新".to_string()),
+        Ok(()) => (
+            true,
+            "updated",
+            format!(
+                "已更新 {} → {}",
+                before_commit.clone().unwrap_or_default(),
+                after_commit.clone().unwrap_or_default()
+            ),
+        ),
+        Err(error) => (false, "failed", format!("拉取失败：{}", error)),
+    };
+    PluginMarketplaceSync {
+        marketplace: marketplace.to_string(),
+        vendor: vendor.to_string(),
+        path: Some(root.to_string_lossy().to_string()),
+        updated,
+        status: status.to_string(),
+        before_commit,
+        after_commit,
+        message,
+    }
+}
+
+/// 市场升级的单步结果（失败也进 steps，前端按行展示明细）
+#[derive(Debug, Clone, serde::Serialize)]
+pub struct MarketplaceUpgradeStep {
+    /// 厂商：claude / codex
+    pub vendor: String,
+    /// 命令目标：marketplace:{市场} / {插件}@{市场} / installed-plugins
+    pub target: String,
+    pub ok: bool,
+    /// 截断到约 500 字符的 stdout/stderr 摘要（失败原因可读）
+    pub message: String,
+}
+
+/// 市场批量升级报告
+#[derive(Debug, Clone, serde::Serialize)]
+pub struct MarketplaceUpgradeReport {
+    pub marketplace: String,
+    pub steps: Vec<MarketplaceUpgradeStep>,
+    /// 形如 "wps-docs@r-d-center"
+    pub upgraded_plugins: Vec<String>,
+    /// 找不到可执行文件的厂商，形如 ["claude"]
+    pub cli_missing: Vec<String>,
+}
+
+/// 官方 CLI 单条命令超时。与 git pull 同口径：网络/安装动作不允许无限挂起。
+const CLI_UPGRADE_TIMEOUT: Duration = Duration::from_secs(120);
+/// step.message 截断长度
+const CLI_MESSAGE_LIMIT: usize = 500;
+/// 测试注入点：优先于 PATH 发现（GUI 进程 PATH 常常不含 nvm 目录）
+const CLI_ENV_CLAUDE: &str = "QS_VIBE_CLAUDE_BIN";
+const CLI_ENV_CODEX: &str = "QS_VIBE_CODEX_BIN";
+
+/// 在程序内升级某个插件市场的已安装插件：调用官方 claude/codex CLI，
+/// 而不是自己改写它们的缓存/installed_plugins.json。
+///
+/// 存在的理由：插件缓存与「已安装插件」的权威状态都归官方 CLI 管，本工具只做只读镜像；
+/// 此前用户必须离开 App 去 CLI 里升级市场，再回来点技能更新。
+#[tauri::command]
+pub async fn upgrade_marketplace_plugins(
+    marketplace: String,
+) -> Result<MarketplaceUpgradeReport, VibeError> {
+    tauri::async_runtime::spawn_blocking(move || upgrade_marketplace_plugins_sync(marketplace))
+        .await
+        .map_err(|error| {
+            VibeError::Path(format!(
+                "upgrade_marketplace_plugins task failed: {}",
+                error
+            ))
+        })?
+}
+
+fn upgrade_marketplace_plugins_sync(
+    marketplace: String,
+) -> Result<MarketplaceUpgradeReport, VibeError> {
+    if !is_plain_plugin_name(&marketplace) {
+        return Err(VibeError::Path(
+            "upgrade_marketplace_plugins 仅接受纯市场名".to_string(),
+        ));
+    }
+    // 厂商归属判定在起线程前完成：它读配置/清单文件，决定要不要 spawn
+    let has_claude = vendor_has_marketplace("claude", &marketplace);
+    let has_codex = vendor_has_marketplace("codex", &marketplace);
+    if !has_claude && !has_codex {
         return Err(VibeError::Path(format!(
-            "未找到市场「{}」的本地克隆（Claude: ~/.claude/plugins/marketplaces/{}）",
+            "未找到市场「{}」的本地记录（Claude: ~/.claude/plugins/marketplaces/{}）",
             marketplace, marketplace
         )));
     }
-    Ok(results)
+    let mut report = MarketplaceUpgradeReport {
+        marketplace: marketplace.clone(),
+        steps: Vec::new(),
+        upgraded_plugins: Vec::new(),
+        cli_missing: Vec::new(),
+    };
+    // 两个厂商各跑官方 CLI（网络 + 安装），互不依赖：串行要等两份耗时叠加。
+    // merge 顺序固定 claude→codex（join 顺序），steps 不随线程完成先后抖动。
+    std::thread::scope(|scope| {
+        let claude = has_claude.then(|| {
+            let market = marketplace.clone();
+            scope.spawn(move || upgrade_claude_marketplace(&market))
+        });
+        let codex = has_codex.then(|| {
+            let market = marketplace.clone();
+            scope.spawn(move || upgrade_codex_marketplace(&market))
+        });
+        for handle in [claude, codex] {
+            let Some(handle) = handle else {
+                continue;
+            };
+            match handle.join() {
+                Ok(part) => merge_marketplace_upgrade_report(&mut report, part),
+                Err(_) => warn!("Marketplace upgrade worker panicked"),
+            }
+        }
+    });
+    Ok(report)
+}
+
+/// 把单厂商的子报告并入总报告（顺序由调用方保证）
+fn merge_marketplace_upgrade_report(
+    into: &mut MarketplaceUpgradeReport,
+    part: MarketplaceUpgradeReport,
+) {
+    into.steps.extend(part.steps);
+    for plugin in part.upgraded_plugins {
+        push_upgraded_plugin(into, plugin);
+    }
+    for vendor in part.cli_missing {
+        if !into.cli_missing.iter().any(|existing| existing == &vendor) {
+            into.cli_missing.push(vendor);
+        }
+    }
+}
+
+/// 市场索引刷新步：git 来源才调用官方 CLI；本地来源市场没有远程索引可拉，
+/// 调用必失败（Codex 实测 "not configured as a Git marketplace"），改为成功跳过步。
+fn push_marketplace_refresh(
+    report: &mut MarketplaceUpgradeReport,
+    vendor: &str,
+    marketplace: &str,
+    refresh: impl FnOnce() -> CliRunOutcome,
+) {
+    if marketplace_source_kind(vendor, marketplace) == "local" {
+        push_marketplace_step(
+            report,
+            vendor,
+            format!("marketplace:{}", marketplace),
+            true,
+            format!(
+                "本地市场（source_type={}），无远程索引可拉取，跳过市场刷新",
+                marketplace_source(vendor, marketplace)
+                    .as_deref()
+                    .unwrap_or("local")
+            ),
+        );
+        return;
+    }
+    let outcome = refresh();
+    push_cli_command_step(
+        report,
+        vendor,
+        format!("marketplace:{}", marketplace),
+        &outcome,
+    );
+}
+
+/// 该厂商是否安装了该市场（决定要不要调用它的 CLI）。
+///
+/// 主口径是 `marketplace_clone_root`，但它不够：Codex 的 git 市场快照落在
+/// `{CODEX_HOME}/.tmp/marketplaces/{市场}`（官方实现细节，不在 plugins/marketplaces 下），
+/// 从本地路径添加的市场也可能没有克隆。故再补只读证据：该厂商已安装插件名单里有
+/// `{plugin}@{市场}`，或 Codex config.toml 里有 `[marketplaces.{市场}]` 段。
+/// 反之只按克隆判定会让本机 Codex 侧的升级整条静默跳过。
+fn vendor_has_marketplace(vendor: &str, marketplace: &str) -> bool {
+    if marketplace_clone_root(vendor, marketplace).is_some() {
+        return true;
+    }
+    if vendor == "codex" {
+        let (marketplaces, plugin_keys) = codex_config_marketplaces_and_plugins();
+        marketplaces.iter().any(|name| name == marketplace)
+            || plugin_keys
+                .iter()
+                .any(|key| key.split_once('@').map(|(_, m)| m == marketplace).unwrap_or(false))
+    } else {
+        // known_marketplaces.json 里登记过该市场（哪怕还没装插件、克隆还没建）也算有记录
+        marketplace_source("claude", marketplace).is_some()
+            || claude_installed_plugins_for_marketplace(marketplace)
+                .map(|installs| !installs.is_empty())
+                .unwrap_or(false)
+    }
+}
+
+/// 市场来源的原始声明：Codex 取 `config.toml` 的 `[marketplaces.{市场}].source_type`
+/// （"git" / "local"），Claude 取 `plugins/known_marketplaces.json` 的
+/// `[{市场}].source.source`（"github" / "git" / "url" / "local" / "directory"）。
+/// 返回 None = 该厂商没有该市场的记录。
+fn marketplace_source(vendor: &str, marketplace: &str) -> Option<String> {
+    if !is_plain_plugin_name(marketplace) {
+        return None;
+    }
+    if vendor == "codex" {
+        let home = codex_config_home()?;
+        let content = fs::read_to_string(home.join("config.toml")).ok()?;
+        let config = toml::from_str::<toml::Value>(&content).ok()?;
+        let source = config
+            .get("marketplaces")?
+            .get(marketplace)?
+            .get("source_type")?
+            .as_str()?
+            .trim()
+            .to_string();
+        return (!source.is_empty()).then_some(source);
+    }
+    let home = claude_config_home()?;
+    let content = fs::read_to_string(home.join("plugins").join("known_marketplaces.json")).ok()?;
+    let parsed: serde_json::Value = serde_json::from_str(&content).ok()?;
+    let source = parsed.get(marketplace)?.get("source")?;
+    // 两种历史形态：{"source": {"source": "github"}} 与 {"source": "local"}
+    let value = source
+        .as_str()
+        .or_else(|| source.get("source").and_then(|value| value.as_str()))?
+        .trim()
+        .to_string();
+    (!value.is_empty()).then_some(value)
+}
+
+/// 归一化市场来源类型：git（有远程可拉）| local（本地目录，无远程索引）| unknown。
+///
+/// 用途：本地来源市场对 `plugin marketplace update/upgrade` 必然失败
+/// （Codex 实测 "not configured as a Git marketplace"），调用它只会多出一条
+/// ok=false 的 step；按来源类型跳过这个刷新步，逐插件安装/更新照常。
+fn marketplace_source_kind(vendor: &str, marketplace: &str) -> &'static str {
+    match marketplace_source(vendor, marketplace).as_deref() {
+        Some("git") | Some("github") | Some("url") | Some("git-url") => "git",
+        Some("local") | Some("directory") => "local",
+        _ => "unknown",
+    }
+}
+
+/// Claude 的 `installed_plugins.json` 里属于某市场的一条安装记录。
+struct ClaudePluginInstall {
+    plugin: String,
+    /// 安装作用域 user/project/local/managed；官方 CLI 升级时必须按作用域指定
+    scope: String,
+}
+
+/// 读取 Claude `installed_plugins.json`（尊重 `CLAUDE_CONFIG_DIR`），
+/// 枚举 `{plugin}@{marketplace}` 的安装记录。
+///
+/// 返回 None 表示文件缺失/无法解析（调用方给「无记录」提示），
+/// 返回 Some(vec) 且为空表示文件可读但该市场没有已安装插件。
+fn claude_installed_plugins_for_marketplace(
+    marketplace: &str,
+) -> Option<Vec<ClaudePluginInstall>> {
+    let claude_home = claude_config_home()?;
+    let path = claude_home.join("plugins").join("installed_plugins.json");
+    let content = fs::read_to_string(path).ok()?;
+    let parsed: ClaudeInstalledPluginsFile = serde_json::from_str(&content).ok()?;
+    let mut installs: Vec<ClaudePluginInstall> = Vec::new();
+    for (key, entries) in &parsed.plugins {
+        let Some((plugin, market)) = key.split_once('@') else {
+            continue;
+        };
+        if market != marketplace || !is_plain_plugin_name(plugin) {
+            continue;
+        }
+        // 无条目记录时按官方缺省作用域（user）更新一次
+        if entries.is_empty() {
+            installs.push(ClaudePluginInstall {
+                plugin: plugin.to_string(),
+                scope: "user".to_string(),
+            });
+            continue;
+        }
+        for entry in entries {
+            let scope = entry.scope.trim();
+            let scope = if scope.is_empty() { "user" } else { scope };
+            if installs
+                .iter()
+                .any(|existing| existing.plugin == plugin && existing.scope == scope)
+            {
+                continue;
+            }
+            installs.push(ClaudePluginInstall {
+                plugin: plugin.to_string(),
+                scope: scope.to_string(),
+            });
+        }
+    }
+    // 顺序稳定：前端明细不会因 JSON 对象无序迭代而抖动
+    installs.sort_by(|a, b| a.plugin.cmp(&b.plugin).then(a.scope.cmp(&b.scope)));
+    Some(installs)
+}
+
+/// 升级 Claude 侧该市场的插件：先刷新市场，再逐个 `plugin update <plugin> -s <scope>`。
+fn upgrade_claude_marketplace(marketplace: &str) -> MarketplaceUpgradeReport {
+    let mut report = MarketplaceUpgradeReport {
+        marketplace: marketplace.to_string(),
+        steps: Vec::new(),
+        upgraded_plugins: Vec::new(),
+        cli_missing: Vec::new(),
+    };
+    let Some(bin) = find_vendor_cli("claude") else {
+        push_cli_missing_step(&mut report, "claude", marketplace);
+        return report;
+    };
+    // 1. 刷新市场索引/克隆（git 来源才有远程可拉；本地来源市场跳过）
+    push_marketplace_refresh(&mut report, "claude", marketplace, || {
+        run_cli_command(
+            &bin,
+            &["plugin", "marketplace", "update", marketplace],
+            "claude",
+        )
+    });
+
+    // 2. 逐个升级该市场的已安装插件。刷新失败不中止后续步骤：
+    //    单步失败由 steps 表达（任务约定），用户仍可能已装好插件、只需本地更新。
+    let Some(installs) = claude_installed_plugins_for_marketplace(marketplace) else {
+        push_marketplace_step(
+            &mut report,
+            "claude",
+            marketplace.to_string(),
+            true,
+            "未找到 installed_plugins.json，仅刷新市场（无法枚举已安装插件）",
+        );
+        return report;
+    };
+    if installs.is_empty() {
+        push_marketplace_step(
+            &mut report,
+            "claude",
+            marketplace.to_string(),
+            true,
+            "该市场没有已安装插件，仅刷新市场索引",
+        );
+        return report;
+    }
+    for install in installs {
+        let selector = format!("{}@{}", install.plugin, marketplace);
+        let outcome = run_cli_command(
+            &bin,
+            &["plugin", "update", &install.plugin, "-s", &install.scope],
+            "claude",
+        );
+        push_cli_command_step(&mut report, "claude", selector.clone(), &outcome);
+        if outcome.ok {
+            push_upgraded_plugin(&mut report, selector);
+        }
+    }
+    report
+}
+
+/// 升级 Codex 侧该市场的插件：先 `plugin marketplace upgrade`，
+/// 再对该市场已安装的每个插件执行 `plugin add <plugin>@<marketplace>`（装/升级同语义）。
+fn upgrade_codex_marketplace(marketplace: &str) -> MarketplaceUpgradeReport {
+    let mut report = MarketplaceUpgradeReport {
+        marketplace: marketplace.to_string(),
+        steps: Vec::new(),
+        upgraded_plugins: Vec::new(),
+        cli_missing: Vec::new(),
+    };
+    let Some(bin) = find_vendor_cli("codex") else {
+        push_cli_missing_step(&mut report, "codex", marketplace);
+        return report;
+    };
+    // 1. 刷新市场快照：本地来源市场（source_type=local）没有远程 git，跳过
+    push_marketplace_refresh(&mut report, "codex", marketplace, || {
+        run_cli_command(
+            &bin,
+            &["plugin", "marketplace", "upgrade", marketplace, "--json"],
+            "codex",
+        )
+    });
+
+    // 已安装插件名单：优先 CLI 的机器可读清单（权威），失败退回 config.toml，
+    // 避免 CLI 版本不支持 --json 时完全失明。
+    let list = run_cli_command(&bin, &["plugin", "list", "--json"], "codex");
+    let mut plugins = Vec::new();
+    if list.ok {
+        plugins = parse_codex_installed_plugins(&list.stdout, marketplace).unwrap_or_default();
+        push_marketplace_step(
+            &mut report,
+            "codex",
+            "installed-plugins".to_string(),
+            true,
+            format!("发现 {} 个已安装插件", plugins.len()),
+        );
+    } else {
+        push_cli_command_step(&mut report, "codex", "installed-plugins".to_string(), &list);
+    }
+    if plugins.is_empty() {
+        plugins = codex_installed_plugins_from_config(marketplace);
+    }
+    if plugins.is_empty() {
+        push_marketplace_step(
+            &mut report,
+            "codex",
+            marketplace.to_string(),
+            true,
+            "该市场没有已安装插件，仅刷新市场快照",
+        );
+        return report;
+    }
+    for plugin in plugins {
+        let selector = format!("{}@{}", plugin, marketplace);
+        let outcome = run_cli_command(&bin, &["plugin", "add", &selector], "codex");
+        push_cli_command_step(&mut report, "codex", selector.clone(), &outcome);
+        if outcome.ok {
+            push_upgraded_plugin(&mut report, selector);
+        }
+    }
+    report
+}
+
+/// `codex plugin list --json` 的输出。注意该清单是「市场快照里可见的插件」，
+/// 含**未安装**的候选，必须同时过滤 marketplaceName 与 installed，
+/// 否则会把市场里所有可选插件都装一遍。
+#[derive(serde::Deserialize)]
+struct CodexPluginListOutput {
+    #[serde(default)]
+    installed: Vec<CodexPluginListEntry>,
+}
+
+#[derive(serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct CodexPluginListEntry {
+    #[serde(default)]
+    name: String,
+    #[serde(default)]
+    marketplace_name: String,
+    /// 缺省 false：老版本 CLI 若没有该字段，宁可回退 config.toml，
+    /// 也不能把「市场里可用但未安装」的插件当成已安装顺手装上
+    #[serde(default)]
+    installed: bool,
+}
+
+/// 解析 `codex plugin list --json`，返回该市场已安装的插件名（排序去重）。
+fn parse_codex_installed_plugins(stdout: &str, marketplace: &str) -> Option<Vec<String>> {
+    let parsed: CodexPluginListOutput = serde_json::from_str(stdout).ok()?;
+    let mut plugins: Vec<String> = parsed
+        .installed
+        .into_iter()
+        .filter(|entry| {
+            entry.installed
+                && entry.marketplace_name == marketplace
+                && is_plain_plugin_name(&entry.name)
+        })
+        .map(|entry| entry.name)
+        .collect();
+    plugins.sort();
+    plugins.dedup();
+    Some(plugins)
+}
+
+/// 只读解析 Codex `config.toml`：返回（声明的市场名, 已安装插件键 `p@m`）。
+/// 用于市场归属判定与 `plugin list --json` 不可用时的枚举兜底。
+fn codex_config_marketplaces_and_plugins() -> (Vec<String>, Vec<String>) {
+    let Some(home) = codex_config_home() else {
+        return (Vec::new(), Vec::new());
+    };
+    let Ok(content) = fs::read_to_string(home.join("config.toml")) else {
+        return (Vec::new(), Vec::new());
+    };
+    let Ok(config) = toml::from_str::<toml::Value>(&content) else {
+        return (Vec::new(), Vec::new());
+    };
+    let marketplaces = config
+        .get("marketplaces")
+        .and_then(|value| value.as_table())
+        .map(|table| table.keys().cloned().collect())
+        .unwrap_or_default();
+    let plugins = config
+        .get("plugins")
+        .and_then(|value| value.as_table())
+        .map(|table| table.keys().cloned().collect())
+        .unwrap_or_default();
+    (marketplaces, plugins)
+}
+
+/// 从 Codex config.toml 的 `[plugins."p@m"]` 键枚举该市场已安装插件（排序去重）。
+fn codex_installed_plugins_from_config(marketplace: &str) -> Vec<String> {
+    let (_, plugin_keys) = codex_config_marketplaces_and_plugins();
+    let mut plugins: Vec<String> = plugin_keys
+        .iter()
+        .filter_map(|key| key.split_once('@'))
+        .filter(|(plugin, market)| *market == marketplace && is_plain_plugin_name(plugin))
+        .map(|(plugin, _)| plugin.to_string())
+        .collect();
+    plugins.sort();
+    plugins.dedup();
+    plugins
+}
+
+/// 官方 CLI 可执行文件发现：环境变量（测试注入/自定义安装）> PATH > 常见安装位置。
+///
+/// 必须自己做发现：GUI 启动的 Tauri 进程 PATH 往往只有 /usr/bin:/bin:/usr/sbin:/sbin，
+/// 而 claude/codex 通常由 npm/nvm 装在 node 目录下
+/// （本机实测 /Users/macos/.nvm/versions/node/v24.16.0/bin/claude）。
+fn find_vendor_cli(vendor: &str) -> Option<PathBuf> {
+    let env_key = if vendor == "codex" {
+        CLI_ENV_CODEX
+    } else {
+        CLI_ENV_CLAUDE
+    };
+    // 环境变量一旦设置即为权威：测试注入不存在的路径时不能回退去扫真实家目录，
+    // 否则「CLI 缺失」用例会命中开发机上的真 CLI。
+    if let Some(raw) = std::env::var_os(env_key) {
+        let path = PathBuf::from(raw);
+        return is_executable_file(&path).then_some(path);
+    }
+    for dir in cli_search_dirs() {
+        for name in cli_binary_names(vendor) {
+            let candidate = dir.join(&name);
+            if is_executable_file(&candidate) {
+                return Some(candidate);
+            }
+        }
+    }
+    None
+}
+
+/// CLI 搜索目录：PATH 优先，其次常见全局安装位置与 node 版本管理器。
+fn cli_search_dirs() -> Vec<PathBuf> {
+    let mut dirs: Vec<PathBuf> = Vec::new();
+    if let Some(path) = std::env::var_os("PATH") {
+        dirs.extend(std::env::split_paths(&path));
+    }
+    if let Some(home) = dirs::home_dir() {
+        dirs.push(home.join(".local").join("bin"));
+        dirs.push(home.join(".bun").join("bin"));
+        dirs.push(home.join(".volta").join("bin"));
+        // nvm：{home}/.nvm/versions/node/{版本}/bin
+        dirs.extend(node_manager_bin_dirs(
+            &home.join(".nvm").join("versions").join("node"),
+            &[],
+        ));
+        // fnm（macOS）：{home}/Library/Application Support/fnm/node-versions/{版本}/installation/bin
+        dirs.extend(node_manager_bin_dirs(
+            &home
+                .join("Library")
+                .join("Application Support")
+                .join("fnm")
+                .join("node-versions"),
+            &["installation"],
+        ));
+        // fnm（Linux/Windows）：{home}/.local/share/fnm/node-versions/{版本}/installation/bin
+        dirs.extend(node_manager_bin_dirs(
+            &home
+                .join(".local")
+                .join("share")
+                .join("fnm")
+                .join("node-versions"),
+            &["installation"],
+        ));
+    }
+    dirs.push(PathBuf::from("/usr/local/bin"));
+    dirs.push(PathBuf::from("/opt/homebrew/bin"));
+    #[cfg(windows)]
+    if let Some(appdata) = std::env::var_os("APPDATA") {
+        dirs.push(PathBuf::from(appdata).join("npm"));
+    }
+    dirs
+}
+
+/// 枚举 node 版本管理器下的 bin 目录（nvm 直接 `{版本}/bin`，fnm 多一层 installation）。
+/// 版本目录按名字倒序，新版本优先，但不要求语义化排序——命中任意一个即可。
+fn node_manager_bin_dirs(root: &Path, suffix: &[&str]) -> Vec<PathBuf> {
+    let Ok(entries) = fs::read_dir(root) else {
+        return Vec::new();
+    };
+    let mut versions: Vec<PathBuf> = entries
+        .filter_map(|entry| entry.ok())
+        .map(|entry| entry.path())
+        .filter(|path| path.is_dir())
+        .collect();
+    versions.sort();
+    versions.reverse();
+    versions
+        .into_iter()
+        .map(|mut dir| {
+            for segment in suffix {
+                dir = dir.join(segment);
+            }
+            dir.join("bin")
+        })
+        .collect()
+}
+
+/// Windows 的 npm 全局 CLI 是 .cmd 包装器（另有 .exe 分发形态），需依次尝试。
+fn cli_binary_names(vendor: &str) -> Vec<String> {
+    if cfg!(windows) {
+        vec![
+            format!("{}.cmd", vendor),
+            format!("{}.exe", vendor),
+            vendor.to_string(),
+        ]
+    } else {
+        vec![vendor.to_string()]
+    }
+}
+
+/// 可执行文件校验：Unix 要求可执行位（避免把同名普通文件当 CLI 执行），
+/// Windows 只要求是文件（.cmd/.exe 无 Unix 可执行位语义）。
+fn is_executable_file(path: &Path) -> bool {
+    let Ok(metadata) = fs::metadata(path) else {
+        return false;
+    };
+    if !metadata.is_file() {
+        return false;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        metadata.permissions().mode() & 0o111 != 0
+    }
+    #[cfg(not(unix))]
+    {
+        true
+    }
+}
+
+/// 官方 CLI 单条命令的执行结果（不抛错：失败由调用方记 step）
+struct CliRunOutcome {
+    ok: bool,
+    /// 截断后的可读摘要
+    message: String,
+    /// 原始 stdout（`--json` 命令解析用）
+    stdout: String,
+}
+
+/// 执行官方 CLI 子命令：stdin=null 保证非交互（否则 CLI 在非 TTY 下等确认），
+/// stdout/stderr 排空防管道死锁，单条 120s 超时。
+///
+/// 不传 `-y/--yes`：市场若声明了安装命令，官方 CLI 会要求人工确认；本工具不替用户
+/// 默认接受第三方命令，失败按 step 上报，让用户在终端里确认。
+fn run_cli_command(bin: &Path, args: &[&str], vendor: &str) -> CliRunOutcome {
+    let started = Instant::now();
+    let mut command = Command::new(bin);
+    command
+        .args(args)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    tracing::info!(vendor, cli = %bin.display(), args = ?args, "Running plugin marketplace CLI");
+    let mut child = match command.spawn() {
+        Ok(child) => child,
+        Err(error) => {
+            tracing::warn!(vendor, cli = %bin.display(), error = %error, "Plugin marketplace CLI could not start");
+            return CliRunOutcome {
+                ok: false,
+                message: format!("无法启动 {} CLI（{}）：{}", vendor, bin.display(), error),
+                stdout: String::new(),
+            };
+        }
+    };
+    let stdout_handle = child.stdout.take().map(spawn_cli_pipe_reader);
+    let stderr_handle = child.stderr.take().map(spawn_cli_pipe_reader);
+
+    let (exit_status, timed_out) = loop {
+        match child.try_wait() {
+            Ok(Some(status)) => break (Some(status), false),
+            Ok(None) if started.elapsed() >= CLI_UPGRADE_TIMEOUT => {
+                let _ = child.kill();
+                break (child.wait().ok(), true);
+            }
+            Ok(None) => std::thread::sleep(Duration::from_millis(100)),
+            Err(error) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                tracing::warn!(vendor, error = %error, "Plugin marketplace CLI status could not be read");
+                return CliRunOutcome {
+                    ok: false,
+                    message: format!("无法读取 {} CLI 运行状态：{}", vendor, error),
+                    stdout: String::new(),
+                };
+            }
+        }
+    };
+    let stdout = stdout_handle
+        .and_then(|handle| handle.join().ok())
+        .unwrap_or_default();
+    let stderr = stderr_handle
+        .and_then(|handle| handle.join().ok())
+        .unwrap_or_default();
+    let stdout_text = String::from_utf8_lossy(&stdout).trim().to_string();
+    let stderr_text = String::from_utf8_lossy(&stderr).trim().to_string();
+    let duration_ms = started.elapsed().as_millis() as u64;
+
+    if timed_out {
+        tracing::warn!(vendor, args = ?args, duration_ms, "Plugin marketplace CLI timed out");
+        return CliRunOutcome {
+            ok: false,
+            message: format!(
+                "命令超时（{}s）：{}",
+                CLI_UPGRADE_TIMEOUT.as_secs(),
+                summarize_cli_output(&stdout_text, &stderr_text)
+            ),
+            stdout: stdout_text,
+        };
+    }
+    let ok = exit_status.map(|status| status.success()).unwrap_or(false);
+    let exit_code = exit_status.and_then(|status| status.code());
+    tracing::info!(
+        vendor,
+        args = ?args,
+        ok,
+        exit_code = ?exit_code,
+        duration_ms,
+        "Plugin marketplace CLI finished"
+    );
+    let mut message = summarize_cli_output(&stdout_text, &stderr_text);
+    if message.is_empty() {
+        message = if ok {
+            "完成（无输出）".to_string()
+        } else {
+            format!("失败（退出码 {:?}，无输出）", exit_code)
+        };
+    }
+    CliRunOutcome {
+        ok,
+        message,
+        stdout: stdout_text,
+    }
+}
+
+/// 把 stdout/stderr 压成一条可读摘要：stderr 优先（失败原因多在 stderr），
+/// 两段都有时拼接，最后截断到约 500 字符。
+fn summarize_cli_output(stdout: &str, stderr: &str) -> String {
+    let mut parts: Vec<&str> = Vec::new();
+    if !stderr.is_empty() {
+        parts.push(stderr);
+    }
+    if !stdout.is_empty() {
+        parts.push(stdout);
+    }
+    truncate_cli_message(&parts.join(" | "))
+}
+
+/// 按字符（非字节）截断，避免切断多字节字符导致前端显示乱码
+fn truncate_cli_message(text: &str) -> String {
+    let mut chars = text.chars();
+    let truncated: String = chars.by_ref().take(CLI_MESSAGE_LIMIT).collect();
+    if chars.next().is_some() {
+        format!("{}…（已截断）", truncated)
+    } else {
+        truncated
+    }
+}
+
+/// 起线程持续排空管道，避免子进程因管道写满而阻塞
+fn spawn_cli_pipe_reader(pipe: impl std::io::Read + Send + 'static) -> std::thread::JoinHandle<Vec<u8>> {
+    std::thread::spawn(move || {
+        let mut buffer = Vec::new();
+        let mut reader = pipe;
+        let _ = std::io::Read::read_to_end(&mut reader, &mut buffer);
+        buffer
+    })
+}
+
+fn push_marketplace_step(
+    report: &mut MarketplaceUpgradeReport,
+    vendor: &str,
+    target: impl Into<String>,
+    ok: bool,
+    message: impl Into<String>,
+) {
+    let message = message.into();
+    report.steps.push(MarketplaceUpgradeStep {
+        vendor: vendor.to_string(),
+        target: target.into(),
+        ok,
+        message: truncate_cli_message(&message),
+    });
+}
+
+fn push_cli_command_step(
+    report: &mut MarketplaceUpgradeReport,
+    vendor: &str,
+    target: String,
+    outcome: &CliRunOutcome,
+) {
+    push_marketplace_step(report, vendor, target, outcome.ok, outcome.message.clone());
+}
+
+fn push_upgraded_plugin(report: &mut MarketplaceUpgradeReport, selector: String) {
+    if !report
+        .upgraded_plugins
+        .iter()
+        .any(|existing| existing == &selector)
+    {
+        report.upgraded_plugins.push(selector);
+    }
+}
+
+/// CLI 缺失：记 cli_missing 并推一条失败 step，继续其它厂商（绝不 panic）
+fn push_cli_missing_step(
+    report: &mut MarketplaceUpgradeReport,
+    vendor: &str,
+    marketplace: &str,
+) {
+    if !report.cli_missing.iter().any(|existing| existing == vendor) {
+        report.cli_missing.push(vendor.to_string());
+    }
+    let env_key = if vendor == "codex" {
+        CLI_ENV_CODEX
+    } else {
+        CLI_ENV_CLAUDE
+    };
+    push_marketplace_step(
+        report,
+        vendor,
+        format!("marketplace:{}", marketplace),
+        false,
+        format!(
+            "未找到 {} CLI，无法升级该市场的插件。已尝试环境变量 {}、PATH 与常见安装位置（nvm/fnm/homebrew/.local 等）",
+            vendor, env_key
+        ),
+    );
 }
 
 #[tauri::command]
@@ -3488,6 +4367,10 @@ struct ClaudeInstalledPluginsFile {
 struct ClaudePluginInstallEntry {
     #[serde(default)]
     install_path: String,
+    /// 安装作用域（user/project/local/managed）。升级时要按作用域指定，
+    /// 否则同一插件的 project/local 安装不会被更新（官方解析：-s 缺省 auto-detect）。
+    #[serde(default)]
+    scope: String,
 }
 
 /// 读取 Claude Code 官方 installed_plugins.json，
@@ -4897,7 +5780,15 @@ mod tests {
         fixture.write_library("library-newer-than-cache");
 
         let origin = fixture.origin(Some("1.0.0"));
-        let check = check_plugin_update("custom-wps365-doc", &origin, "now".to_string()).unwrap();
+        // 哈希缓存：测试用空缓存（等价于无缓存命中，但调用契约与产线一致）
+        let mut hash_cache = crate::utils::hash::HashCache::default();
+        let check = check_plugin_update(
+            "custom-wps365-doc",
+            &origin,
+            "now".to_string(),
+            &mut hash_cache,
+        )
+        .unwrap();
 
         assert!(!check.available, "同版本内容差异不应报「有更新」");
         let error = check.error.unwrap_or_default();
@@ -4917,7 +5808,15 @@ mod tests {
         fixture.point_installed_plugin_at("1.1.0");
 
         let origin = fixture.origin(Some("1.0.0"));
-        let check = check_plugin_update("custom-wps365-doc", &origin, "now".to_string()).unwrap();
+        // 哈希缓存：测试用空缓存（等价于无缓存命中，但调用契约与产线一致）
+        let mut hash_cache = crate::utils::hash::HashCache::default();
+        let check = check_plugin_update(
+            "custom-wps365-doc",
+            &origin,
+            "now".to_string(),
+            &mut hash_cache,
+        )
+        .unwrap();
 
         assert!(check.available, "版本号前进应报有更新");
         assert!(check.error.is_none());
@@ -4932,8 +5831,14 @@ mod tests {
 
         for dirty in [Some("skills"), None] {
             let origin = fixture.origin(dirty);
-            let check =
-                check_plugin_update("custom-wps365-doc", &origin, "now".to_string()).unwrap();
+            let mut hash_cache = crate::utils::hash::HashCache::default();
+            let check = check_plugin_update(
+                "custom-wps365-doc",
+                &origin,
+                "now".to_string(),
+                &mut hash_cache,
+            )
+            .unwrap();
             assert!(
                 check.available,
                 "无基线时仍应按哈希报更新（version={:?}）",
@@ -4952,7 +5857,15 @@ mod tests {
         fixture.add_clone_skill("1.0.0", "clone-new");
 
         let origin = fixture.origin(Some("1.0.0"));
-        let check = check_plugin_update("custom-wps365-doc", &origin, "now".to_string()).unwrap();
+        // 哈希缓存：测试用空缓存（等价于无缓存命中，但调用契约与产线一致）
+        let mut hash_cache = crate::utils::hash::HashCache::default();
+        let check = check_plugin_update(
+            "custom-wps365-doc",
+            &origin,
+            "now".to_string(),
+            &mut hash_cache,
+        )
+        .unwrap();
 
         assert!(
             check.available,
@@ -4970,10 +5883,40 @@ mod tests {
         fixture.add_clone_skill("1.0.0", "clone-new");
 
         let origin = fixture.origin(Some("1.0.0"));
-        let check = check_plugin_update("custom-wps365-doc", &origin, "now".to_string()).unwrap();
+        // 哈希缓存：测试用空缓存（等价于无缓存命中，但调用契约与产线一致）
+        let mut hash_cache = crate::utils::hash::HashCache::default();
+        let check = check_plugin_update(
+            "custom-wps365-doc",
+            &origin,
+            "now".to_string(),
+            &mut hash_cache,
+        )
+        .unwrap();
 
         assert!(!check.available);
         assert!(check.error.is_none());
+    }
+
+    #[test]
+    fn marketplace_update_skips_skills_without_update() {
+        // F：库内已与市场副本一致（无更新）时不应快照+复制——实机 custom-wps365-doc
+        // 单技能 25MB，每次点「更新市场」都整目录快照进 trash 再原样复制一遍纯属浪费。
+        let fixture = PluginUpdateFixture::new();
+        // 与缓存 1.0.0 完全一致（FakeClaudeCache 的 SKILL.md 就是 description: x）
+        let library = fixture.write_library("x");
+        crate::utils::origin::write_skill_origin(&library, &fixture.origin(Some("1.0.0")))
+            .unwrap();
+
+        let updated = update_plugin_skills_from_marketplace_sync("r-d-center".to_string())
+            .expect("更新应成功");
+
+        assert!(updated.is_empty(), "无更新时不应报告已更新: {:?}", updated);
+        // 没有产生「更新前快照」= 确实没 snapshot、没复制
+        let pre_update = fixture.sandbox.vibe_dir.join(".trash").join("pre-update");
+        let has_snapshot = fs::read_dir(&pre_update)
+            .map(|mut entries| entries.next().is_some())
+            .unwrap_or(false);
+        assert!(!has_snapshot, "无更新时不应快照: {}", pre_update.display());
     }
 
     #[test]
@@ -5722,5 +6665,588 @@ mod bind_source_tests {
         );
         assert!(find_skill_by_name(&repo, "nope").is_err());
         let _ = fs::remove_dir_all(&repo);
+    }
+}
+
+#[cfg(all(test, unix))]
+mod marketplace_upgrade_tests {
+    //! 应用内插件市场升级（`upgrade_marketplace_plugins`）：
+    //! 用临时 CLAUDE_CONFIG_DIR / CODEX_HOME + 伪 CLI 脚本验证官方 CLI 调用契约。
+    //! 全程不读真实家目录：CLI 发现一律指向 `QS_VIBE_*_BIN` 注入的临时脚本，
+    //! 配置根一律指向临时目录。
+    use super::*;
+    use std::ffi::OsString;
+    use std::path::PathBuf;
+
+    /// 市场升级用例共用的环境：全局 env 锁 + 临时配置根 + 伪 CLI。
+    struct UpgradeFixture {
+        _lock: std::sync::MutexGuard<'static, ()>,
+        root: PathBuf,
+        claude_home: PathBuf,
+        codex_home: PathBuf,
+        prev: Vec<(&'static str, Option<OsString>)>,
+    }
+
+    const UPGRADE_ENV_KEYS: [&str; 4] = [
+        "CLAUDE_CONFIG_DIR",
+        "CODEX_HOME",
+        "QS_VIBE_CLAUDE_BIN",
+        "QS_VIBE_CODEX_BIN",
+    ];
+
+    impl UpgradeFixture {
+        fn new() -> Self {
+            let lock = crate::utils::test_env::env_lock();
+            let root = std::env::temp_dir().join(format!(
+                "qs-vibe-upgrade-{}-{}",
+                std::process::id(),
+                uuid::Uuid::new_v4()
+            ));
+            let claude_home = root.join("claude");
+            let codex_home = root.join("codex");
+            fs::create_dir_all(claude_home.join("plugins")).unwrap();
+            fs::create_dir_all(&codex_home).unwrap();
+
+            let prev = UPGRADE_ENV_KEYS
+                .iter()
+                .map(|key| (*key, std::env::var_os(key)))
+                .collect();
+            std::env::set_var("CLAUDE_CONFIG_DIR", &claude_home);
+            std::env::set_var("CODEX_HOME", &codex_home);
+            // 默认指向不存在的 CLI：用例漏注入时也不会回退去 PATH 命中开发机上的真 CLI
+            std::env::set_var("QS_VIBE_CLAUDE_BIN", root.join("missing-claude"));
+            std::env::set_var("QS_VIBE_CODEX_BIN", root.join("missing-codex"));
+
+            Self {
+                _lock: lock,
+                root,
+                claude_home,
+                codex_home,
+                prev,
+            }
+        }
+
+        /// 伪造 Claude 市场克隆目录（`plugins/marketplaces/{市场}`）
+        fn add_claude_marketplace_clone(&self, marketplace: &str) {
+            fs::create_dir_all(
+                self.claude_home
+                    .join("plugins")
+                    .join("marketplaces")
+                    .join(marketplace)
+                    .join("plugins"),
+            )
+            .unwrap();
+        }
+
+        /// 写官方 installed_plugins.json：entries 为 (plugin, marketplace, scope)
+        fn write_claude_installed(&self, entries: &[(&str, &str, &str)]) {
+            let mut plugins = serde_json::Map::new();
+            for (plugin, marketplace, scope) in entries {
+                plugins.insert(
+                    format!("{}@{}", plugin, marketplace),
+                    serde_json::json!([{
+                        "scope": scope,
+                        "installPath": "/tmp/qs-vibe-upgrade-fixture-does-not-exist",
+                        "version": "1.0.0"
+                    }]),
+                );
+            }
+            let body = serde_json::json!({"version": 2, "plugins": plugins});
+            fs::write(
+                self.claude_home
+                    .join("plugins")
+                    .join("installed_plugins.json"),
+                body.to_string(),
+            )
+            .unwrap();
+        }
+
+        /// 写 Codex `config.toml`：市场段（source_type 决定 git/local）+ 已装插件键
+        fn write_codex_marketplace(&self, marketplace: &str, source_type: &str, plugins: &[&str]) {
+            let mut body = format!(
+                "[marketplaces.{}]\nsource_type = \"{}\"\nsource = \"/tmp/qs-vibe-fixture-{}\"\n",
+                marketplace, source_type, marketplace
+            );
+            for plugin in plugins {
+                body.push_str(&format!(
+                    "\n[plugins.\"{}@{}\"]\nenabled = true\n",
+                    plugin, marketplace
+                ));
+            }
+            fs::write(self.codex_home.join("config.toml"), body).unwrap();
+        }
+
+        /// 伪造 Codex 的 git 市场快照 `{CODEX_HOME}/.tmp/marketplaces/{市场}`（含 .git 与一个插件技能）
+        fn add_codex_tmp_clone(&self, marketplace: &str) -> PathBuf {
+            let root = self
+                .codex_home
+                .join(".tmp")
+                .join("marketplaces")
+                .join(marketplace);
+            fs::create_dir_all(root.join(".git")).unwrap();
+            let skill = root
+                .join("plugins")
+                .join("wps-docs")
+                .join("skills")
+                .join("x");
+            fs::create_dir_all(&skill).unwrap();
+            fs::write(skill.join("SKILL.md"), "name: x\ndescription: fixture\n").unwrap();
+            root
+        }
+
+        /// 写 Claude `plugins/known_marketplaces.json`：登记市场来源声明
+        fn write_claude_known_marketplace(&self, marketplace: &str, source: &str) {
+            let mut entries = serde_json::Map::new();
+            entries.insert(
+                marketplace.to_string(),
+                serde_json::json!({
+                    "source": { "source": source },
+                    "installLocation": self
+                        .claude_home
+                        .join("plugins")
+                        .join("marketplaces")
+                        .join(marketplace)
+                        .to_string_lossy(),
+                    "lastUpdated": "2026-01-01T00:00:00.000Z"
+                }),
+            );
+            fs::write(
+                self.claude_home
+                    .join("plugins")
+                    .join("known_marketplaces.json"),
+                serde_json::Value::Object(entries).to_string(),
+            )
+            .unwrap();
+        }
+
+        fn arg_log(&self, vendor: &str) -> PathBuf {
+            self.root.join(format!("{}-args.log", vendor))
+        }
+
+        /// 每次调用都把参数追加进 log 的伪 CLI 脚本正文（不含 shebang）
+        fn log_script(&self, vendor: &str, tail: &str) -> String {
+            format!(
+                "printf '%s\\n' \"$*\" >> \"{}\"\n{}",
+                self.arg_log(vendor).display(),
+                tail
+            )
+        }
+
+        /// 写可执行的伪 CLI 并把 `QS_VIBE_*_BIN` 指向它
+        fn write_fake_cli(&self, vendor: &str, script_body: &str) -> PathBuf {
+            let dir = self.root.join("bin");
+            fs::create_dir_all(&dir).unwrap();
+            let path = dir.join(vendor);
+            fs::write(&path, format!("#!/bin/sh\n{}\n", script_body)).unwrap();
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                fs::set_permissions(&path, fs::Permissions::from_mode(0o755)).unwrap();
+            }
+            let key = if vendor == "codex" {
+                "QS_VIBE_CODEX_BIN"
+            } else {
+                "QS_VIBE_CLAUDE_BIN"
+            };
+            std::env::set_var(key, &path);
+            path
+        }
+
+        fn read_arg_log(&self, vendor: &str) -> String {
+            fs::read_to_string(self.arg_log(vendor)).unwrap_or_default()
+        }
+    }
+
+    impl Drop for UpgradeFixture {
+        fn drop(&mut self) {
+            for (key, value) in self.prev.drain(..) {
+                match value {
+                    Some(value) => std::env::set_var(key, value),
+                    None => std::env::remove_var(key),
+                }
+            }
+            let _ = fs::remove_dir_all(&self.root);
+        }
+    }
+
+    #[test]
+    fn rejects_non_plain_marketplace_name() {
+        // 市场名来自前端参数，拼路径/命令前必须挡住 `..` 与分隔符
+        for name in ["../evil", "a/b", "a\\b", ""] {
+            let error = upgrade_marketplace_plugins_sync(name.to_string())
+                .expect_err("非法市场名必须报错");
+            assert!(matches!(error, VibeError::Path(_)), "{:?}", error);
+        }
+    }
+
+    #[test]
+    fn unknown_market_is_an_error() {
+        let fixture = UpgradeFixture::new();
+        let error = upgrade_marketplace_plugins_sync("nope".to_string())
+            .expect_err("两边都没有该市场记录时应报错");
+        assert!(matches!(error, VibeError::Path(_)), "{:?}", error);
+        // 未触发任何 CLI 调用
+        assert!(fixture.read_arg_log("claude").is_empty());
+        assert!(fixture.read_arg_log("codex").is_empty());
+    }
+
+    #[test]
+    fn claude_upgrade_refreshes_marketplace_and_updates_installed_plugins() {
+        let fixture = UpgradeFixture::new();
+        fixture.add_claude_marketplace_clone("r-d-center");
+        fixture.write_claude_installed(&[
+            ("wps-docs", "r-d-center", "user"),
+            ("aws-assistant", "r-d-center", "project"),
+            ("other-plugin", "another-market", "user"),
+        ]);
+        fixture.write_fake_cli("claude", &fixture.log_script("claude", "echo \"ok: $*\"\nexit 0"));
+
+        let report =
+            upgrade_marketplace_plugins_sync("r-d-center".to_string()).expect("升级应成功");
+
+        assert_eq!(report.marketplace, "r-d-center");
+        assert!(report.cli_missing.is_empty(), "{:?}", report.cli_missing);
+        assert!(
+            report.steps.iter().all(|step| step.ok),
+            "所有步骤应成功: {:?}",
+            report.steps
+        );
+        assert!(report
+            .upgraded_plugins
+            .contains(&"wps-docs@r-d-center".to_string()));
+        assert!(report
+            .upgraded_plugins
+            .contains(&"aws-assistant@r-d-center".to_string()));
+        assert_eq!(report.upgraded_plugins.len(), 2);
+
+        let args = fixture.read_arg_log("claude");
+        assert!(
+            args.contains("plugin marketplace update r-d-center"),
+            "应先刷新市场: {args}"
+        );
+        assert!(
+            args.contains("plugin update wps-docs -s user"),
+            "应按安装作用域更新: {args}"
+        );
+        assert!(
+            args.contains("plugin update aws-assistant -s project"),
+            "project 作用域条目也需更新: {args}"
+        );
+        assert!(
+            !args.contains("other-plugin"),
+            "其它市场的插件不应被升级: {args}"
+        );
+        // Codex 没有该市场的任何记录 → 不产生 codex 步骤
+        assert!(report.steps.iter().all(|step| step.vendor == "claude"));
+    }
+
+    #[test]
+    fn claude_installed_plugins_alone_enable_upgrade() {
+        // 无市场克隆（本地路径市场）但装过插件 → 仍应走官方 CLI 刷新+更新
+        let fixture = UpgradeFixture::new();
+        fixture.write_claude_installed(&[("wps-docs", "r-d-center", "user")]);
+        fixture.write_fake_cli("claude", &fixture.log_script("claude", "exit 0"));
+
+        let report =
+            upgrade_marketplace_plugins_sync("r-d-center".to_string()).expect("升级应成功");
+
+        assert!(report
+            .upgraded_plugins
+            .contains(&"wps-docs@r-d-center".to_string()));
+        assert!(fixture
+            .read_arg_log("claude")
+            .contains("plugin marketplace update r-d-center"));
+    }
+
+    #[test]
+    fn failed_cli_steps_are_reported_without_error() {
+        let fixture = UpgradeFixture::new();
+        fixture.add_claude_marketplace_clone("r-d-center");
+        fixture.write_claude_installed(&[("wps-docs", "r-d-center", "user")]);
+        fixture.write_fake_cli(
+            "claude",
+            &fixture.log_script(
+                "claude",
+                "echo 'boom: marketplace unavailable' 1>&2\nexit 1",
+            ),
+        );
+
+        // 单步失败只体现在 steps 里，整条命令不报 Err
+        let report = upgrade_marketplace_plugins_sync("r-d-center".to_string())
+            .expect("单步失败不应导致整体报错");
+
+        assert!(report.upgraded_plugins.is_empty());
+        assert!(report.steps.iter().all(|step| !step.ok), "{:?}", report.steps);
+        assert!(report
+            .steps
+            .iter()
+            .any(|step| step.target == "marketplace:r-d-center"));
+        let messages: Vec<&str> = report
+            .steps
+            .iter()
+            .map(|step| step.message.as_str())
+            .collect();
+        assert!(
+            messages.iter().any(|message| message.contains("boom")),
+            "失败原因应进入 step.message: {:?}",
+            messages
+        );
+        // 每条 command step 都带厂商与目标
+        assert!(report
+            .steps
+            .iter()
+            .all(|step| step.vendor == "claude" && !step.target.is_empty()));
+    }
+
+    #[test]
+    fn missing_cli_is_reported_not_fatal() {
+        let fixture = UpgradeFixture::new();
+        fixture.add_claude_marketplace_clone("r-d-center");
+        fixture.write_claude_installed(&[("wps-docs", "r-d-center", "user")]);
+        // 不注入伪 CLI：环境变量指向不存在的路径 → 记 cli_missing，不 panic、不 Err
+
+        let report = upgrade_marketplace_plugins_sync("r-d-center".to_string())
+            .expect("缺 CLI 不应导致命令报错");
+
+        assert_eq!(report.cli_missing, vec!["claude".to_string()]);
+        assert!(report.upgraded_plugins.is_empty());
+        assert!(report
+            .steps
+            .iter()
+            .any(|step| !step.ok && step.vendor == "claude"));
+        assert!(report.steps.iter().any(|step| step.message.contains("未找到 claude CLI")));
+    }
+
+    #[test]
+    fn codex_upgrade_uses_plugin_list_and_add() {
+        let fixture = UpgradeFixture::new();
+        fs::write(
+            fixture.codex_home.join("config.toml"),
+            "[marketplaces.r-d-center]\nsource_type = \"git\"\nsource = \"git@example:r-d-center.git\"\n\n[plugins.\"wps-docs@r-d-center\"]\nenabled = true\n",
+        )
+        .unwrap();
+        // 真实 `codex plugin list --json` 是「市场快照里可见的插件」清单，含未安装项：
+        // 只有 installed=true 且 marketplaceName 命中才允许 plugin add
+        let list_json = r#"{"installed":[
+            {"pluginId":"wps-docs@r-d-center","name":"wps-docs","marketplaceName":"r-d-center","installed":true},
+            {"pluginId":"unused@r-d-center","name":"unused","marketplaceName":"r-d-center","installed":false},
+            {"pluginId":"other@another-market","name":"other","marketplaceName":"another-market","installed":true}
+        ]}"#;
+        let script = fixture.log_script(
+            "codex",
+            &format!(
+                "case \"$1 $2\" in\n  \"plugin list\") printf '%s' '{}'; exit 0 ;;\nesac\nexit 0",
+                list_json
+            ),
+        );
+        fixture.write_fake_cli("codex", &script);
+
+        let report =
+            upgrade_marketplace_plugins_sync("r-d-center".to_string()).expect("升级应成功");
+
+        assert_eq!(
+            report.upgraded_plugins,
+            vec!["wps-docs@r-d-center".to_string()]
+        );
+        assert!(report.cli_missing.is_empty(), "{:?}", report.cli_missing);
+        assert!(report.steps.iter().all(|step| step.ok), "{:?}", report.steps);
+        assert!(report.steps.iter().all(|step| step.vendor == "codex"));
+
+        let args = fixture.read_arg_log("codex");
+        assert!(
+            args.contains("plugin marketplace upgrade r-d-center --json"),
+            "应先刷新市场快照: {args}"
+        );
+        assert!(args.contains("plugin list --json"), "{args}");
+        assert!(args.contains("plugin add wps-docs@r-d-center"), "{args}");
+        assert!(!args.contains("unused"), "未安装插件不应被 add: {args}");
+        assert!(!args.contains("add other@"), "其它市场的插件不应被升级: {args}");
+    }
+
+    #[test]
+    fn codex_falls_back_to_config_when_list_fails() {
+        let fixture = UpgradeFixture::new();
+        fs::write(
+            fixture.codex_home.join("config.toml"),
+            "[marketplaces.r-d-center]\nsource_type = \"git\"\n\n[plugins.\"wps-docs@r-d-center\"]\nenabled = true\n",
+        )
+        .unwrap();
+        // 老版本 CLI 没有 plugin list --json → 退回 config.toml 枚举
+        fixture.write_fake_cli(
+            "codex",
+            &fixture.log_script(
+                "codex",
+                "case \"$1 $2\" in\n  \"plugin list\") echo 'list unavailable' 1>&2; exit 2 ;;\nesac\nexit 0",
+            ),
+        );
+
+        let report =
+            upgrade_marketplace_plugins_sync("r-d-center".to_string()).expect("升级应成功");
+
+        assert_eq!(
+            report.upgraded_plugins,
+            vec!["wps-docs@r-d-center".to_string()]
+        );
+        assert!(
+            report
+                .steps
+                .iter()
+                .any(|step| !step.ok && step.target == "installed-plugins"),
+            "list 失败的步骤应被记录: {:?}",
+            report.steps
+        );
+        assert!(fixture
+            .read_arg_log("codex")
+            .contains("plugin add wps-docs@r-d-center"));
+    }
+
+    #[test]
+    fn step_message_is_truncated() {
+        // 官方 CLI 可能吐大段 JSON/堆栈，step.message 必须截断（前端明细不被撑爆）
+        let long = "x".repeat(2000);
+        let message = truncate_cli_message(&long);
+        assert!(message.chars().count() <= CLI_MESSAGE_LIMIT + 8, "{}", message.chars().count());
+        assert!(message.ends_with("…（已截断）"));
+        assert!(!truncate_cli_message("short").ends_with('…'));
+    }
+
+    // ── A：克隆发现与同步语义 ───────────────────────────────────────────
+
+    #[test]
+    fn codex_tmp_marketplace_clone_is_discovered() {
+        // Codex 的 git 市场快照落在 {CODEX_HOME}/.tmp/marketplaces/{市场}（官方实现细节），
+        // 只查 plugins/marketplaces 会让 codex 的 git 市场被判成「无克隆」→ 误报「未找到克隆」。
+        let fixture = UpgradeFixture::new();
+        let root = fixture.add_codex_tmp_clone("r-d-center");
+        assert_eq!(
+            marketplace_clone_root("codex", "r-d-center"),
+            Some(root.clone())
+        );
+
+        // 非 git 目录不算克隆：未完成的临时快照不该被当成克隆去 pull
+        let plain = fixture
+            .codex_home
+            .join(".tmp")
+            .join("marketplaces")
+            .join("plain");
+        fs::create_dir_all(&plain).unwrap();
+        assert_eq!(marketplace_clone_root("codex", "plain"), None);
+
+        // 同步时把无效克隆归为 failed（返回 Ok，不 Err）
+        let results =
+            sync_plugin_marketplace_sync("r-d-center".to_string()).expect("有克隆时不应报错");
+        assert_eq!(results.len(), 1);
+        assert_eq!(results[0].vendor, "codex");
+        assert_eq!(results[0].status, "failed", "{:?}", results[0]);
+        assert!(results[0].path.is_some());
+    }
+
+    #[test]
+    fn local_market_sync_is_skipped_not_error() {
+        // 本地来源市场（codex source_type="local"）没有 git 克隆：应返回 skipped，
+        // 而不是 Err（旧实现让前端第①步报「未找到本地克隆」的误报）。
+        let fixture = UpgradeFixture::new();
+        fixture.write_codex_marketplace("openai-primary-runtime", "local", &[]);
+        let results = sync_plugin_marketplace_sync("openai-primary-runtime".to_string())
+            .expect("本地来源市场不应报错");
+        assert_eq!(results.len(), 1);
+        assert_eq!(results[0].vendor, "codex");
+        assert_eq!(results[0].status, "skipped");
+        assert!(!results[0].updated);
+        assert!(results[0].path.is_none());
+        assert!(results[0].message.contains("无需拉取"), "{:?}", results[0].message);
+
+        // Claude 侧同口径：known_marketplaces.json 有记录也算有市场（即使无克隆）
+        fixture.write_claude_known_marketplace("local-claude-market", "local");
+        let claude_results = sync_plugin_marketplace_sync("local-claude-market".to_string())
+            .expect("本地来源市场不应报错");
+        assert_eq!(claude_results.len(), 1);
+        assert_eq!(claude_results[0].vendor, "claude");
+        assert_eq!(claude_results[0].status, "skipped");
+
+        // 完全查无此市场仍然报错（保留原错误文案）
+        let error =
+            sync_plugin_marketplace_sync("nope".to_string()).expect_err("查无此市场应报错");
+        assert!(matches!(error, VibeError::Path(_)), "{:?}", error);
+    }
+
+    // ── B：本地来源市场跳过 CLI 市场索引刷新 ─────────────────────────────
+
+    #[test]
+    fn codex_local_market_skips_marketplace_refresh() {
+        // codex 对本地市场执行 `plugin marketplace upgrade` 实测必失败
+        // （"not configured as a Git marketplace"）：应改为成功跳过步，且仍逐插件 add。
+        let fixture = UpgradeFixture::new();
+        fixture.write_codex_marketplace("openai-primary-runtime", "local", &["wps-docs"]);
+        // plugin list 失败 → 回退 config.toml 枚举（顺带覆盖兜底路径）
+        fixture.write_fake_cli(
+            "codex",
+            &fixture.log_script(
+                "codex",
+                "case \"$1 $2\" in\n  \"plugin list\") exit 2 ;;\nesac\nexit 0",
+            ),
+        );
+
+        let report = upgrade_marketplace_plugins_sync("openai-primary-runtime".to_string())
+            .expect("升级应成功");
+
+        let refresh_steps: Vec<&MarketplaceUpgradeStep> = report
+            .steps
+            .iter()
+            .filter(|step| step.target == "marketplace:openai-primary-runtime")
+            .collect();
+        assert_eq!(refresh_steps.len(), 1, "{:?}", report.steps);
+        assert!(
+            refresh_steps[0].ok,
+            "本地市场的刷新步应为成功跳过: {:?}",
+            refresh_steps[0]
+        );
+        assert!(
+            refresh_steps[0].message.contains("本地市场"),
+            "{:?}",
+            refresh_steps[0].message
+        );
+        let args = fixture.read_arg_log("codex");
+        assert!(
+            !args.contains("marketplace upgrade"),
+            "本地市场无远程索引，不应调用 CLI 市场刷新: {args}"
+        );
+        assert!(
+            args.contains("plugin add wps-docs@openai-primary-runtime"),
+            "{args}"
+        );
+        assert_eq!(
+            report.upgraded_plugins,
+            vec!["wps-docs@openai-primary-runtime".to_string()]
+        );
+    }
+
+    #[test]
+    fn claude_local_market_skips_marketplace_update() {
+        let fixture = UpgradeFixture::new();
+        fixture.write_claude_known_marketplace("local-market", "local");
+        fixture.write_claude_installed(&[("wps-docs", "local-market", "user")]);
+        fixture.write_fake_cli("claude", &fixture.log_script("claude", "exit 0"));
+
+        let report =
+            upgrade_marketplace_plugins_sync("local-market".to_string()).expect("升级应成功");
+
+        let refresh = report
+            .steps
+            .iter()
+            .find(|step| step.target == "marketplace:local-market")
+            .expect("应有市场刷新步");
+        assert!(refresh.ok, "{:?}", refresh);
+        assert!(refresh.message.contains("本地市场"), "{:?}", refresh.message);
+        let args = fixture.read_arg_log("claude");
+        assert!(
+            !args.contains("marketplace update"),
+            "本地市场无远程索引，不应调用 CLI 刷新: {args}"
+        );
+        assert!(args.contains("plugin update wps-docs -s user"), "{args}");
+        assert_eq!(
+            report.upgraded_plugins,
+            vec!["wps-docs@local-market".to_string()]
+        );
     }
 }

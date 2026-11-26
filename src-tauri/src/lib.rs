@@ -145,6 +145,7 @@ pub fn run() {
             commands::skills::adopt_plugin_skill,
             commands::skills::update_plugin_skills_from_marketplace,
             commands::skills::sync_plugin_marketplace,
+            commands::skills::upgrade_marketplace_plugins,
             commands::skills::check_skill_update,
             commands::skills::check_all_skill_updates,
             commands::skills::load_update_checks,

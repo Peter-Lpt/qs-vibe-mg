@@ -6,7 +6,13 @@ import { useProjectsStore } from "../../stores/projects";
 import { useAppStore } from "../../stores/app";
 import { normalizeProjectPath } from "../../composables/useSkillProjectStatus";
 import { useToast } from "../../composables/useToast";
-import type { Skill, SkillSource, SyncTarget } from "../../types";
+import type {
+  MarketplaceUpgradeReport,
+  PluginMarketplaceSync,
+  Skill,
+  SkillSource,
+  SyncTarget,
+} from "../../types";
 import AppDialog from "../common/AppDialog.vue";
 import SkeletonCard from "../common/SkeletonCard.vue";
 
@@ -21,10 +27,11 @@ const loading = ref(false);
 const searchQuery = ref("");
 const checkingUpdates = ref(false);
 const updateResults = ref<Record<string, { available: boolean; error?: string }>>({});
-const updatingMarketplace = ref<string | null>(null);
 const checkingMarkets = ref<Set<string>>(new Set());
-// 正在 git pull 市场克隆的市场（独立于检查，两者可同时进行但按钮各自 busy）
-const syncingMarkets = ref<Set<string>>(new Set());
+// 正在跑一键「更新市场」的市场（兼防并发；组头按钮据此显示分步文案并禁用）
+const upgradingMarkets = ref<Set<string>>(new Set());
+// 正在更新单个技能的行（行内「更新」按钮各自 busy，互不牵连）
+const updatingSkillIds = ref<Set<string>>(new Set());
 
 // 是否显示已认领的技能：默认隐藏。
 // 已认领技能同时存在于中心库（主列表）与插件缓存，默认双处展示会造成「重复」观感；
@@ -167,7 +174,7 @@ function getMarketplaceName(skill: Skill): string | null {
 
 // ── 分组：厂商（Claude/Codex）→ 市场 → 技能 ───────────
 // 以市场（缓存一级目录）为分组单位：同一市场的插件共享一个 git 源，
-// 「更新此市场全部插件」等动作也是以市场为粒度，按插件分组会把它们拆散。
+// 「更新市场」等动作也是以市场为粒度，按插件分组会把它们拆散。
 interface PluginGroup {
   key: string;
   /** 展示名：市场名（如 r-d-center / coe-skills），厂商由上级分组承担 */
@@ -382,26 +389,29 @@ async function fetchPluginSkills() {
   if (loading.value) return;
   loading.value = true;
   try {
+    // 只拉列表：列表到手立刻解除骨架，更新检查不参与首屏
     pluginSkills.value = await skillsStore.fetchPluginSkills();
-    // 自动检查已认领 plugin 的更新（使用 TTL 缓存），随后应用折叠状态
-    await autoCheckUpdates();
     applyExpansionState();
   } catch (e: unknown) {
     toast.show(String(e), "error");
   } finally {
     loading.value = false;
   }
+  // 更新检查转后台（并发 + TTL）：慢检查不再拖住首屏，结果回来补徽章/计数
+  if (!checkingUpdates.value) void autoCheckUpdates();
 }
 
-// 自动检查更新（使用 TTL 缓存，进入页面时调用）
+// 自动检查更新（后台：并发 + TTL 缓存）。静默失败，不打扰用户
 async function autoCheckUpdates() {
   const adoptedSkills = pluginSkills.value.filter((s) => s.adopted === true);
   if (adoptedSkills.length === 0) return;
+  checkingUpdates.value = true;
   try {
-    const results = await skillsStore.checkPluginUpdates(adoptedSkills.map((s) => s.id));
-    updateResults.value = results;
+    updateResults.value = await skillsStore.checkPluginUpdates(adoptedSkills.map((s) => s.id));
   } catch {
-    // 静默失败，不打扰用户
+    // 静默失败：列表本身已经可用
+  } finally {
+    checkingUpdates.value = false;
   }
 }
 
@@ -620,7 +630,8 @@ function isMarketChecking(marketplace: string): boolean {
 }
 
 // 只强制刷新本市场已认领技能（忽略 TTL，不碰其他市场）
-async function checkMarketUpdates(marketplace: string) {
+// silent=true 时不自报结果，由调用方（一键更新市场）汇总成一条 toast
+async function checkMarketUpdates(marketplace: string, silent = false): Promise<void> {
   const skills = marketAdoptedSkills(marketplace);
   if (skills.length === 0 || isMarketChecking(marketplace)) return;
   checkingMarkets.value = new Set([...checkingMarkets.value, marketplace]);
@@ -637,6 +648,7 @@ async function checkMarketUpdates(marketplace: string) {
       })
     );
     updateResults.value = next;
+    if (silent) return;
     const available = skills.filter((s) => next[s.id]?.available).length;
     const blocked = skills.filter((s) => next[s.id]?.error).length;
     if (available > 0) {
@@ -656,50 +668,273 @@ async function checkMarketUpdates(marketplace: string) {
   }
 }
 
+// ── 应用内一键更新市场 ─────────────────────────────────────
+// 五步串行：拉取市场克隆 → 官方 CLI 升级插件 → 重扫缓存 → 强制重查 → 更新库内已认领技能。
+// 拉取与 CLI 升级互为兜底：CLI 缺失或插件版本号未变（官方不重建缓存）时，克隆是唯一能拿到真值的内容源。
+type UpgradePhase = "sync" | "plugins" | "scan" | "check" | "update";
+
+const UPGRADE_PHASE_KEYS: Record<UpgradePhase, string> = {
+  sync: "plugins.upgrade_step_sync",
+  plugins: "plugins.upgrade_step_plugins",
+  scan: "plugins.upgrade_step_scan",
+  check: "plugins.upgrade_step_check",
+  update: "plugins.updating",
+};
+
+// 各市场当前进行到哪一步（组头按钮据此显示分步 busy 文案）
+const marketUpgradePhase = ref<Record<string, UpgradePhase>>({});
+// 「更新全部市场」的进度；null = 未在进行（同时承担防重复点击）
+const upgradeAllProgress = ref<{ done: number; total: number } | null>(null);
+const upgradingAllMarkets = computed(() => upgradeAllProgress.value !== null);
+
+function isMarketUpgrading(marketplace: string): boolean {
+  return upgradingMarkets.value.has(marketplace);
+}
+
+function setMarketUpgradePhase(marketplace: string, phase: UpgradePhase | null) {
+  const next = { ...marketUpgradePhase.value };
+  if (phase) next[marketplace] = phase;
+  else delete next[marketplace];
+  marketUpgradePhase.value = next;
+}
+
+/** 组头主按钮文案：空闲=「更新市场」，进行中=当前步骤 */
+function marketUpgradeLabel(marketplace: string): string {
+  const phase = marketUpgradePhase.value[marketplace];
+  return phase ? t(UPGRADE_PHASE_KEYS[phase]) : t("plugins.market_upgrade");
+}
+
 /**
- * 同步市场克隆（对官方 CLI 维护的 git 副本做 `git pull --ff-only`），完成后重跑本市场检测。
- *
- * 为什么需要这个入口：官方插件缓存只在插件版本号变化时重建。当市场内容变了但版本号没变时，
- * 缓存永远是旧内容，后端门控会判「方向不明」而拒绝更新——此时唯一出路是先拉克隆。
+ * 全部市场（去重排序）：「更新全部市场」的遍历范围，也是该按钮的显示条件。
+ * 含 0 个已认领技能的市场也要算——「在 App 内直接更新插件市场」本身就发生在这类市场上，
+ * 若只遍历已认领市场，用户最常见的「装了插件但还没认领」场景会被整个封住。
  */
-async function syncMarket(marketplace: string) {
-  if (syncingMarkets.value.has(marketplace)) return;
-  syncingMarkets.value = new Set([...syncingMarkets.value, marketplace]);
+const upgradeableMarkets = computed<string[]>(() => {
+  const names = new Set<string>();
+  for (const skill of pluginSkills.value) {
+    const marketplace = getMarketplaceName(skill);
+    if (marketplace) names.add(marketplace);
+  }
+  return [...names].sort((a, b) => a.localeCompare(b));
+});
+
+/** 单市场一键更新的结果（流程本身不弹 toast：「更新全部市场」需要汇总成一条） */
+interface MarketUpgradeOutcome {
+  marketplace: string;
+  /** 官方 CLI 实际升级的插件数 */
+  plugins: number;
+  /** 库内实际更新的技能数 */
+  skills: number;
+  /** 未找到官方 CLI 的厂商（后端已回退克隆） */
+  cliMissing: string[];
+  /** 首个失败原因（步骤失败/命令异常）；无则 undefined */
+  firstFailure?: string;
+}
+
+/** 同步结果状态：新后端直接给 status，老后端按 updated 兜底；只有 "failed" 算失败 */
+function syncResultStatus(
+  result: PluginMarketplaceSync
+): "updated" | "up_to_date" | "skipped" | "failed" {
+  return result.status ?? (result.updated ? "updated" : "up_to_date");
+}
+
+/** 执行五步流程，不弹 toast——结果交调用方汇总 */
+async function runMarketUpgrade(marketplace: string): Promise<MarketUpgradeOutcome> {
+  let firstFailure: string | undefined;
+  const noteFailure = (message: string) => {
+    if (!firstFailure) firstFailure = message;
+  };
+
+  // ① 拉取市场克隆：失败只记录原因并继续（不阻断后面的 CLI 升级与技能更新）
+  setMarketUpgradePhase(marketplace, "sync");
   try {
-    const results = await skillsStore.syncPluginMarketplace(marketplace);
-    const failed = results.filter((r) => !r.updated && !r.message.includes("已是最新"));
-    const changed = results.filter((r) => r.updated);
+    const syncResults = await skillsStore.syncPluginMarketplace(marketplace);
+    // 按 status 判定：skipped（本地来源市场/无克隆）与 up_to_date 都不是失败
+    const failed = syncResults.filter((r) => syncResultStatus(r) === "failed");
     if (failed.length > 0) {
-      toast.show(
-        failed.map((r) => `${r.vendor}: ${r.message}`).join("；"),
-        "warning"
-      );
-    } else if (changed.length > 0) {
-      toast.show(
-        t("plugins.market_synced", {
-          marketplace,
-          detail: changed.map((r) => `${r.vendor} ${r.message}`).join("；"),
-        }),
-        "success"
-      );
-    } else {
-      toast.show(t("plugins.market_already_latest", { marketplace }), "info");
-    }
-    // 克隆有变化才需要重查（拉取前后 commit 相同说明内容没变，省一次磁盘扫描）
-    if (changed.length > 0) {
-      await checkMarketUpdates(marketplace);
+      noteFailure(failed.map((r) => `${r.vendor}: ${r.message}`).join("；"));
     }
   } catch (e: unknown) {
-    toast.show(String(e), "error");
-  } finally {
-    const rest = new Set(syncingMarkets.value);
-    rest.delete(marketplace);
-    syncingMarkets.value = rest;
+    noteFailure(String(e));
+  }
+
+  // ② 官方 CLI 升级插件；CLI 缺失时后端回退克隆，并把厂商名写进 cli_missing
+  setMarketUpgradePhase(marketplace, "plugins");
+  let report: MarketplaceUpgradeReport = {
+    marketplace,
+    steps: [],
+    upgraded_plugins: [],
+    cli_missing: [],
+  };
+  try {
+    report = await skillsStore.upgradeMarketplacePlugins(marketplace);
+    const failedStep = report.steps.find((step) => !step.ok);
+    if (failedStep) {
+      noteFailure(`${failedStep.vendor} ${failedStep.target}: ${failedStep.message}`);
+    }
+  } catch (e: unknown) {
+    noteFailure(String(e));
+  }
+
+  // ③ 只重扫插件缓存列表（升级后活跃版本目录可能已变）：
+  // 这里用 store 的纯列表拉取，不走组件 fetchPluginSkills——否则会再触发一次后台整轮检查
+  setMarketUpgradePhase(marketplace, "scan");
+  try {
+    pluginSkills.value = await skillsStore.fetchPluginSkills();
+  } catch (e: unknown) {
+    noteFailure(String(e));
+  }
+
+  // ④ 本流程唯一一次检测：force 重查本市场已认领技能（silent：结果并入汇总 toast）
+  setMarketUpgradePhase(marketplace, "check");
+  try {
+    await checkMarketUpdates(marketplace, true);
+  } catch (e: unknown) {
+    noteFailure(String(e));
+  }
+
+  // ⑤ 从市场克隆/缓存更新库内已认领技能（后端按溯源派发）
+  setMarketUpgradePhase(marketplace, "update");
+  let updatedIds: string[] = [];
+  try {
+    updatedIds = await skillsStore.updatePluginSkillsFromMarketplace(marketplace);
+  } catch (e: unknown) {
+    noteFailure(String(e));
+  }
+
+  // 已更新的技能不再有「有更新」徽章：清掉本页的检测结果快照
+  if (updatedIds.length > 0) {
+    const nextResults = { ...updateResults.value };
+    for (const id of updatedIds) delete nextResults[id];
+    updateResults.value = nextResults;
+  }
+
+  return {
+    marketplace,
+    plugins: report.upgraded_plugins.length,
+    skills: updatedIds.length,
+    cliMissing: report.cli_missing,
+    firstFailure,
+  };
+}
+
+/** 单市场结果 → 一条 toast：成功报数量；CLI 缺失/步骤失败仍是同一条，附首个原因 */
+function reportMarketUpgrade(outcome: MarketUpgradeOutcome) {
+  const params = { plugins: outcome.plugins, skills: outcome.skills };
+  if (outcome.cliMissing.length > 0) {
+    const vendors = outcome.cliMissing.join(", ");
+    toast.show(
+      outcome.firstFailure
+        ? t("plugins.market_upgrade_cli_missing_reason", {
+            ...params,
+            vendors,
+            reason: outcome.firstFailure,
+          })
+        : t("plugins.market_upgrade_cli_missing", { ...params, vendors }),
+      "warning"
+    );
+  } else if (outcome.firstFailure) {
+    toast.show(
+      t("plugins.market_upgrade_failed", {
+        ...params,
+        marketplace: outcome.marketplace,
+        reason: outcome.firstFailure,
+      }),
+      "warning"
+    );
+  } else {
+    toast.show(t("plugins.market_upgraded", params), "success");
   }
 }
 
-function isMarketSyncing(marketplace: string): boolean {
-  return syncingMarkets.value.has(marketplace);
+/** 组头「更新市场」：单市场一键流程（自带结果 toast） */
+async function handleUpgradeMarket(marketplace: string) {
+  if (isMarketUpgrading(marketplace) || upgradingAllMarkets.value) return;
+  upgradingMarkets.value = new Set([...upgradingMarkets.value, marketplace]);
+  try {
+    reportMarketUpgrade(await runMarketUpgrade(marketplace));
+  } catch (e: unknown) {
+    // 五步内部已各自兜住异常，走到这里属意外错误
+    toast.show(String(e), "error");
+  } finally {
+    // KeepAlive 下组件不销毁：无论成功/失败/切走视图都要手动恢复 busy，否则按钮永久卡死
+    const rest = new Set(upgradingMarkets.value);
+    rest.delete(marketplace);
+    upgradingMarkets.value = rest;
+    setMarketUpgradePhase(marketplace, null);
+  }
+}
+
+/** 工具栏「更新全部市场」文案：空闲=「更新全部市场」，进行中=「更新中… 2/3」 */
+const upgradeAllLabel = computed(() => {
+  const progress = upgradeAllProgress.value;
+  return progress
+    ? t("plugins.market_upgrading_all", progress)
+    : t("plugins.market_upgrade_all");
+});
+
+/** 串行更新所有插件市场（并发跑官方 CLI 与 git pull 会互相扰动） */
+async function handleUpgradeAllMarkets() {
+  if (upgradingAllMarkets.value) return;
+  const markets = upgradeableMarkets.value;
+  if (markets.length === 0) return;
+  upgradeAllProgress.value = { done: 0, total: markets.length };
+  const outcomes: MarketUpgradeOutcome[] = [];
+  try {
+    for (const [index, marketplace] of markets.entries()) {
+      upgradeAllProgress.value = { done: index, total: markets.length };
+      // 该市场已有单市场动作在跑：跳过，避免同一市场并发升级
+      if (isMarketUpgrading(marketplace)) continue;
+      upgradingMarkets.value = new Set([...upgradingMarkets.value, marketplace]);
+      try {
+        outcomes.push(await runMarketUpgrade(marketplace));
+      } catch (e: unknown) {
+        outcomes.push({
+          marketplace,
+          plugins: 0,
+          skills: 0,
+          cliMissing: [],
+          firstFailure: String(e),
+        });
+      } finally {
+        const rest = new Set(upgradingMarkets.value);
+        rest.delete(marketplace);
+        upgradingMarkets.value = rest;
+        setMarketUpgradePhase(marketplace, null);
+      }
+    }
+  } finally {
+    upgradeAllProgress.value = null;
+  }
+  // 全部结束：一条汇总 toast（有问题时用 warning 并附首个原因）
+  const plugins = outcomes.reduce((sum, o) => sum + o.plugins, 0);
+  const skills = outcomes.reduce((sum, o) => sum + o.skills, 0);
+  const problems = outcomes.filter((o) => o.firstFailure || o.cliMissing.length > 0);
+  if (problems.length === 0) {
+    toast.show(
+      t("plugins.market_upgrade_all_done", {
+        markets: markets.length,
+        plugins,
+        skills,
+      }),
+      "success"
+    );
+    return;
+  }
+  const first = problems[0];
+  const reason =
+    first.firstFailure ??
+    t("plugins.cli_missing_short", { vendors: first.cliMissing.join(", ") });
+  toast.show(
+    t("plugins.market_upgrade_all_partial", {
+      markets: markets.length,
+      failed: problems.length,
+      plugins,
+      skills,
+      reason,
+    }),
+    "warning"
+  );
 }
 
 // 官方 CLI 修复命令（只产出可复制文本，不代执行、不写 Claude/Codex 状态文件）
@@ -735,36 +970,38 @@ function copyFixCommands(marketplace: string, vendor: string) {
   );
 }
 
-// 更新同一 marketplace 的所有 plugin skills
-async function handleUpdateMarketplace(marketplace: string) {
-  updatingMarketplace.value = marketplace;
-  const blockedBefore = marketBlockedSkills(marketplace).length;
+// 行内「更新」：只更新这一个技能（旧实现点一个技能却整市场更新，误导用户）
+function isSkillUpdating(skillId: string): boolean {
+  return updatingSkillIds.value.has(skillId);
+}
+
+async function handleUpdateSkill(skill: Skill) {
+  if (isSkillUpdating(skill.id)) return;
+  updatingSkillIds.value = new Set([...updatingSkillIds.value, skill.id]);
   try {
-    const updatedIds = await skillsStore.updatePluginSkillsFromMarketplace(marketplace);
-    // 未命中任何行时不要报「成功更新 0 个」：否则看起来像点了没反应（徽章也不会变）。
-    // 若这些行本就被后端判为「不可自动更新」，要点明原因与修复路径。
-    if (updatedIds.length === 0) {
-      if (blockedBefore > 0) {
-        toast.show(
-          t("plugins.market_update_blocked", { marketplace, count: blockedBefore }),
-          "warning"
-        );
-      } else {
-        toast.show(t("plugins.marketplace_nothing_updated", { marketplace }), "warning");
-      }
-    } else {
-      toast.show(t("plugins.marketplace_updated", { count: updatedIds.length, marketplace }), "success");
+    await skillsStore.updateSkill(skill.id, true);
+    // 更新后按该技能重跑检测：徽章/计数才能收敛（updateSkill 已清掉旧检测结果）
+    try {
+      const check = await skillsStore.checkSkillUpdate(skill.id, true);
+      updateResults.value = {
+        ...updateResults.value,
+        [skill.id]: { available: check.available, error: check.error },
+      };
+    } catch (e: unknown) {
+      updateResults.value = {
+        ...updateResults.value,
+        [skill.id]: { available: false, error: String(e) },
+      };
     }
-    // 清除已更新的 skill 的更新状态
-    const newResults = { ...updateResults.value };
-    for (const id of updatedIds) {
-      delete newResults[id];
-    }
-    updateResults.value = newResults;
+    pluginSkills.value = await skillsStore.fetchPluginSkills();
+    toast.show(t("plugins.skill_updated", { name: skill.name || skill.id }), "success");
   } catch (e: unknown) {
     toast.show(String(e), "error");
   } finally {
-    updatingMarketplace.value = null;
+    // 与市场级一致：KeepAlive 下必须手动恢复，否则切视图回来按钮卡在 busy
+    const rest = new Set(updatingSkillIds.value);
+    rest.delete(skill.id);
+    updatingSkillIds.value = rest;
   }
 }
 
@@ -812,6 +1049,26 @@ onActivated(() => {
           </template>
         </span>
         <div class="ml-auto flex items-center gap-1">
+          <!-- 后台检查更新中的轻量提示：列表已渲染，检查结果回来再补徽章/计数 -->
+          <span
+            v-if="checkingUpdates && !loading"
+            class="flex items-center gap-1 text-[11px]"
+            style="color: var(--c-text-secondary);"
+          >
+            <RefreshCw :size="11" class="animate-spin" />
+            {{ t("plugins.checking_updates") }}
+          </span>
+          <!-- 工具栏可见文字按钮：串行一键更新所有插件市场（含 0 已认领技能的市场） -->
+          <button
+            v-if="upgradeableMarkets.length > 0"
+            class="action-toolbar-text gap-1 disabled:opacity-50 disabled:cursor-not-allowed"
+            :title="t('plugins.market_upgrade_all_hint')"
+            :disabled="upgradingAllMarkets"
+            @click="handleUpgradeAllMarkets"
+          >
+            <CloudDownload :size="14" :class="{ 'animate-spin': upgradingAllMarkets }" />
+            {{ upgradeAllLabel }}
+          </button>
           <button
             v-if="adoptedHiddenCount > 0 && !searching"
             class="action-toolbar-icon"
@@ -984,40 +1241,29 @@ onActivated(() => {
                 >
                   {{ t("plugins.market_blocked_count", { count: marketBlockedSkills(group.key).length }) }}
                 </span>
-                <template v-if="marketAdoptedSkills(group.key).length > 0">
-                  <!-- 先拉克隆再更新：缓存因版本号未变而陈旧时，这是产品内唯一的出路 -->
-                  <button
-                    class="market-action-btn"
-                    :disabled="isMarketSyncing(group.key) || isMarketChecking(group.key)"
-                    :title="t('plugins.market_sync_hint')"
-                    @click.stop="syncMarket(group.key)"
-                  >
-                    <DownloadCloud
-                      :size="12"
-                      :class="{ 'animate-bounce': isMarketSyncing(group.key) }"
-                    />
-                    {{ isMarketSyncing(group.key) ? t("plugins.market_syncing") : t("plugins.market_sync") }}
-                  </button>
-                  <button
-                    class="market-action-btn"
-                    :disabled="isMarketChecking(group.key)"
-                    @click.stop="checkMarketUpdates(group.key)"
-                  >
-                    <RefreshCw :size="12" :class="{ 'animate-spin': isMarketChecking(group.key) }" />
-                    {{ t("plugins.market_check_updates") }}
-                  </button>
-                  <button
-                    class="market-action-btn"
-                    :disabled="updatingMarketplace === group.key"
-                    @click.stop="handleUpdateMarketplace(group.key)"
-                  >
-                    <CloudDownload
-                      :size="12"
-                      :class="{ 'animate-spin': updatingMarketplace === group.key }"
-                    />
-                    {{ t("plugins.market_update_adopted") }}
-                  </button>
-                </template>
+                <!-- 组头动作：检查更新（次要，仅有已认领技能时才有意义）+ 更新市场（primary，所有市场都有） -->
+                <button
+                  v-if="marketAdoptedSkills(group.key).length > 0"
+                  class="market-action-btn"
+                  :disabled="isMarketChecking(group.key) || isMarketUpgrading(group.key) || upgradingAllMarkets"
+                  @click.stop="checkMarketUpdates(group.key)"
+                >
+                  <RefreshCw :size="12" :class="{ 'animate-spin': isMarketChecking(group.key) }" />
+                  {{ t("plugins.market_check_updates") }}
+                </button>
+                <!-- 更新市场不依赖已认领技能：0 已认领的市场同样要能在 App 内升级插件 -->
+                <button
+                  class="market-action-btn market-action-btn--primary"
+                  :disabled="isMarketUpgrading(group.key) || isMarketChecking(group.key) || upgradingAllMarkets"
+                  :title="t('plugins.market_upgrade_hint')"
+                  @click.stop="handleUpgradeMarket(group.key)"
+                >
+                  <CloudDownload
+                    :size="12"
+                    :class="{ 'animate-spin': isMarketUpgrading(group.key) }"
+                  />
+                  {{ marketUpgradeLabel(group.key) }}
+                </button>
               </div>
             </div>
 
@@ -1047,15 +1293,7 @@ onActivated(() => {
               >
                 {{ t("plugins.copy_fix_command") }}
               </button>
-              <!-- 缓存陈旧/版本号未变时的正解：先拉市场克隆，再从克隆更新 -->
-              <button
-                class="shrink-0 cursor-pointer rounded px-1.5 py-0.5 text-[10px] font-medium transition-colors hover:brightness-110"
-                style="background: var(--c-primary, #3b82f6); color: #fff;"
-                :disabled="isMarketSyncing(group.key)"
-                @click.stop="syncMarket(group.key)"
-              >
-                {{ t("plugins.blocked_sync_first") }}
-              </button>
+              <!-- 重复的「先同步市场」已删：组头「更新市场」已覆盖该出路（拉取 + 升级 + 更新一条链） -->
             </div>
 
             <!-- 技能卡 -->
@@ -1209,17 +1447,17 @@ onActivated(() => {
                       </div>
                     </template>
                   </div>
-                  <!-- 更新按钮（已认领且有更新可用时显示） -->
+                  <!-- 单技能更新（已认领且有更新可用时显示）：只更新这一行，不再整市场连带 -->
                   <button
-                    v-if="isAdopted(skill) && updateResults[skill.id]?.available && getMarketplaceName(skill)"
-                    class="h-6 px-2 flex items-center justify-center rounded cursor-pointer transition-colors text-[10px] font-medium shrink-0 hover:brightness-110"
+                    v-if="isAdopted(skill) && updateResults[skill.id]?.available"
+                    class="h-6 px-2 flex items-center justify-center rounded cursor-pointer transition-colors text-[10px] font-medium shrink-0 hover:brightness-110 disabled:opacity-50 disabled:cursor-not-allowed"
                     style="background: var(--c-warning-light, rgba(234, 179, 8, 0.15)); color: var(--c-warning, #eab308);"
-                    :title="t('plugins.update_marketplace')"
-                    :disabled="updatingMarketplace === getMarketplaceName(skill)"
-                    @click.stop="handleUpdateMarketplace(getMarketplaceName(skill)!)"
+                    :title="t('plugins.update_skill_hint')"
+                    :disabled="isSkillUpdating(skill.id)"
+                    @click.stop="handleUpdateSkill(skill)"
                   >
-                    <RefreshCw :size="12" class="mr-1" :class="{ 'animate-spin': updatingMarketplace === getMarketplaceName(skill) }" />
-                    {{ t("plugins.update_marketplace_scope", { marketplace: getMarketplaceName(skill) }) }}
+                    <RefreshCw :size="12" class="mr-1" :class="{ 'animate-spin': isSkillUpdating(skill.id) }" />
+                    {{ isSkillUpdating(skill.id) ? t("plugins.updating") : t("plugins.update") }}
                   </button>
                 </div>
                 <div v-if="skill.description" class="plugin-desc px-3.5 pb-3 text-[11px]" style="color: var(--c-text-secondary);">
@@ -1380,7 +1618,7 @@ onActivated(() => {
   overflow: hidden;
 }
 
-/* 市场组头动作按钮：两个按钮同规格 */
+/* 市场组头动作按钮：次要（检查更新）与主按钮（更新市场）同规格，主按钮强调色 */
 .market-action-btn {
   display: inline-flex;
   align-items: center;
@@ -1394,12 +1632,24 @@ onActivated(() => {
   font-size: 10px;
   font-weight: 500;
   cursor: pointer;
-  transition: background 0.15s ease, color 0.15s ease;
+  transition: background 0.15s ease, color 0.15s ease, filter 0.15s ease;
 }
 
 .market-action-btn:hover:not(:disabled) {
   background: var(--c-surface-hover);
   color: var(--c-text);
+}
+
+.market-action-btn--primary {
+  border-color: var(--c-primary, #3b82f6);
+  background: var(--c-primary, #3b82f6);
+  color: #fff;
+}
+
+.market-action-btn--primary:hover:not(:disabled) {
+  background: var(--c-primary, #3b82f6);
+  color: #fff;
+  filter: brightness(1.08);
 }
 
 .market-action-btn:disabled {

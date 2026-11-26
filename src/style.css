@@ -254,7 +254,11 @@ body {
   backdrop-filter: blur(6px) saturate(1.05);
 }
 
+/* 纵向 flex：header/footer 不收缩，body 承担剩余高度并内部滚动——
+   否则内容超限时 body 不收缩，footer 会被 overflow:hidden 裁掉 */
 .modal-shell {
+  display: flex;
+  flex-direction: column;
   max-height: min(82vh, 760px);
   overflow: hidden;
   border: 1px solid var(--c-border);
@@ -266,6 +270,7 @@ body {
 
 .modal-header {
   display: flex;
+  flex-shrink: 0;
   align-items: flex-start;
   justify-content: space-between;
   gap: 12px;
@@ -274,12 +279,16 @@ body {
 }
 
 .modal-body {
+  flex: 1 1 auto;
+  min-height: 0;
   overflow-y: auto;
+  overscroll-behavior: contain;
   padding: 18px;
 }
 
 .modal-actions {
   display: flex;
+  flex-shrink: 0;
   justify-content: flex-end;
   gap: 8px;
   padding: 12px 18px;
@@ -1024,6 +1033,75 @@ button {
   line-height: inherit;
 }
 
+/* 统一按钮体系：.ui-btn + primary/secondary/ghost，只用主题 token，暗色自动跟随 */
+.ui-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+  min-height: 34px;
+  padding: 0 14px;
+  border: 1px solid transparent;
+  border-radius: var(--radius-sm);
+  font-size: 12px;
+  font-weight: 500;
+  line-height: 1.2;
+  cursor: pointer;
+  transition:
+    background var(--dur-fast) var(--ease-out),
+    border-color var(--dur-fast) var(--ease-out),
+    color var(--dur-fast) var(--ease-out),
+    box-shadow var(--dur-fast) var(--ease-out),
+    transform var(--dur-fast) var(--ease-out);
+}
+.ui-btn:focus-visible {
+  outline: none;
+  border-color: var(--c-primary);
+  box-shadow: 0 0 0 3px var(--c-primary-light);
+}
+.ui-btn:active:not(:disabled) {
+  transform: translateY(1px);
+}
+.ui-btn:disabled {
+  opacity: 0.55;
+  cursor: not-allowed;
+  transform: none;
+  box-shadow: none;
+}
+
+.ui-btn-primary {
+  border-color: var(--c-primary);
+  background: var(--c-primary);
+  color: #fff;
+}
+.ui-btn-primary:hover:not(:disabled) {
+  border-color: var(--c-primary-hover);
+  background: var(--c-primary-hover);
+}
+
+.ui-btn-secondary {
+  border-color: var(--c-border);
+  background: var(--c-surface);
+  color: var(--c-text);
+}
+.ui-btn-secondary:hover:not(:disabled) {
+  border-color: color-mix(in srgb, var(--c-primary) 42%, var(--c-border));
+  background: var(--c-surface-hover);
+}
+.ui-btn-secondary:active:not(:disabled) {
+  background: var(--c-surface-active);
+}
+
+.ui-btn-ghost {
+  border-color: transparent;
+  background: transparent;
+  color: var(--c-text-secondary);
+}
+.ui-btn-ghost:hover:not(:disabled) {
+  background: var(--c-surface-hover);
+  color: var(--c-text);
+}
+
 /* Hover utility classes for CSS variable themes */
 .btn-primary {
   background: var(--c-primary);
@@ -1275,12 +1353,9 @@ input:focus, textarea:focus, select:focus {
   margin-bottom: 18px;
 }
 
+/* 模式 tab 复用 .ui-btn 视觉，此处只管网格排布 */
 .install-mode-tab {
-  min-height: 38px;
-  border: 1px solid var(--c-border);
-  border-radius: var(--radius-sm);
-  font-size: 12px;
-  cursor: pointer;
+  width: 100%;
 }
 
 .install-field-label {
@@ -1314,9 +1389,6 @@ input:focus, textarea:focus, select:focus {
 
 .install-browse-button {
   padding: 0 13px;
-  background: var(--c-surface);
-  color: var(--c-text);
-  cursor: pointer;
 }
 
 .install-field-hint,
@@ -1372,6 +1444,11 @@ input:focus, textarea:focus, select:focus {
   display: grid;
   grid-template-columns: repeat(auto-fill, minmax(140px, 1fr));
   gap: 6px;
+  /* agent 多时限高内部滚动，避免顶高弹窗把 footer 挤出可视区 */
+  max-height: 168px;
+  overflow-y: auto;
+  overscroll-behavior: contain;
+  padding-right: 2px;
 }
 
 .install-target-item {
@@ -1403,25 +1480,9 @@ input:focus, textarea:focus, select:focus {
   gap: 8px;
 }
 
-.install-cancel-button,
-.install-submit-button {
-  min-width: 76px;
-  min-height: 36px;
-  border-radius: var(--radius-sm);
-  font-size: 12px;
-  cursor: pointer;
-}
-
-.install-cancel-button {
-  border: 1px solid var(--c-border);
-  background: var(--c-surface);
-  color: var(--c-text);
-}
-
-.install-submit-button {
-  border: 1px solid var(--c-primary);
-  background: var(--c-primary);
-  color: white;
+/* footer 两枚主/次按钮等宽，保持与其它弹窗一致的收尾观感 */
+.install-actions > .ui-btn {
+  min-width: 84px;
 }
 
 @media (max-width: 720px) {

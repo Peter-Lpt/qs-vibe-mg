@@ -1,7 +1,14 @@
 import { defineStore } from "pinia";
 import { computed, ref, watch } from "vue";
 import { invoke } from "@tauri-apps/api/core";
-import type { AppConfig, PluginMarketplaceSync, Skill, SkillUpdateCheck, SyncTarget } from "../types";
+import type {
+  AppConfig,
+  MarketplaceUpgradeReport,
+  PluginMarketplaceSync,
+  Skill,
+  SkillUpdateCheck,
+  SyncTarget,
+} from "../types";
 import { useAgentsStore } from "./agents";
 import { useAppStore } from "./app";
 
@@ -207,6 +214,26 @@ export const useSkillsStore = defineStore("skills", () => {
   }
 
   /**
+   * 清掉某市场相关技能的检测缓存（内存 TTL + 检测结果）。
+   * 市场内容或插件版本变化后旧检测结果不再可信，由调用方重跑检查。
+   * （市场名在来源上——SkillSource.plugin_marketplace；Skill 自身只有 plugin_source 展示串）
+   */
+  function clearMarketplaceUpdateChecks(marketplace: string) {
+    const next = { ...updateChecks.value };
+    let changed = false;
+    for (const skill of skills.value) {
+      if (skill.sources.some((source) => source.plugin_marketplace === marketplace)) {
+        updateCheckCache.delete(skill.id);
+        if (skill.id in next) {
+          delete next[skill.id];
+          changed = true;
+        }
+      }
+    }
+    if (changed) updateChecks.value = next;
+  }
+
+  /**
    * 同步市场克隆（对官方 CLI 维护的 git 副本做 `git pull --ff-only`）。
    *
    * 为什么需要：官方插件缓存只在 plugin.json 版本号变化时重建。版本号没变而市场已更新时，
@@ -214,32 +241,46 @@ export const useSkillsStore = defineStore("skills", () => {
    */
   async function syncPluginMarketplace(marketplace: string): Promise<PluginMarketplaceSync[]> {
     const results = await invoke<PluginMarketplaceSync[]>("sync_plugin_marketplace", { marketplace });
-    if (results.some((item) => item.updated)) {
-      for (const skill of skills.value) {
-        // 市场名在来源上（SkillSource.plugin_marketplace），Skill 自身只有 plugin_source 展示串
-        if (skill.sources.some((source) => source.plugin_marketplace === marketplace)) {
-          updateCheckCache.delete(skill.id);
-          const next = { ...updateChecks.value };
-          delete next[skill.id];
-          updateChecks.value = next;
-        }
-      }
+    // 按 status 判定是否真有内容变化（老后端无 status 时按 updated 兜底）；skipped/failed 不清缓存
+    const changed = results.some(
+      (item) => (item.status ?? (item.updated ? "updated" : "up_to_date")) === "updated"
+    );
+    if (changed) {
+      clearMarketplaceUpdateChecks(marketplace);
     }
     return results;
   }
 
-  // 检查插件更新（带 TTL 保护，进入页面时自动调用；复用 checkSkillUpdate 的缓存）
+  /**
+   * 应用内一键更新市场：调用官方 CLI 升级该市场的插件（`claude plugin update` / `codex plugin add`），
+   * CLI 缺失时后端回退到市场克隆。返回分步报告，调用方据此提示。
+   *
+   * 成功即清掉该市场相关技能的检测缓存：插件版本/内容已变，旧结果不再可信（调用方随后强制重查）。
+   */
+  async function upgradeMarketplacePlugins(
+    marketplace: string
+  ): Promise<MarketplaceUpgradeReport> {
+    const report = await invoke<MarketplaceUpgradeReport>("upgrade_marketplace_plugins", {
+      marketplace,
+    });
+    clearMarketplaceUpdateChecks(marketplace);
+    return report;
+  }
+
+  // 检查插件更新（带 TTL 保护，进入页面时在后台调用；复用 checkSkillUpdate 的缓存）
+  // 并发执行：串行时单条慢检查（git fetch / 目录哈希）会把整轮拖到数秒，首屏与刷新都受影响。
   async function checkPluginUpdates(skillIds: string[]): Promise<Record<string, { available: boolean; error?: string }>> {
-    const results: Record<string, { available: boolean; error?: string }> = {};
-    for (const id of skillIds) {
-      try {
-        const check = await checkSkillUpdate(id);
-        results[id] = { available: check.available, error: check.error };
-      } catch (e) {
-        results[id] = { available: false, error: String(e) };
-      }
-    }
-    return results;
+    const entries = await Promise.all(
+      skillIds.map(async (id): Promise<[string, { available: boolean; error?: string }]> => {
+        try {
+          const check = await checkSkillUpdate(id);
+          return [id, { available: check.available, error: check.error }];
+        } catch (e) {
+          return [id, { available: false, error: String(e) }];
+        }
+      })
+    );
+    return Object.fromEntries(entries);
   }
 
   async function checkSkillUpdate(skillId: string, force = false): Promise<SkillUpdateCheck> {
@@ -405,6 +446,7 @@ export const useSkillsStore = defineStore("skills", () => {
     updateSkill,
     updatePluginSkillsFromMarketplace,
     syncPluginMarketplace,
+    upgradeMarketplacePlugins,
     checkSkillUpdate,
     checkAllSkillUpdates,
     loadUpdateChecks,

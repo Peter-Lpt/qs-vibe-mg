@@ -52,9 +52,35 @@ export interface PluginMarketplaceSync {
   vendor: string;
   path?: string;
   updated: boolean;
+  /**
+   * 同步结果状态（新后端提供）。
+   * 老后端无该字段时前端按 `status ?? (updated ? "updated" : "up_to_date")` 兜底；
+   * 只有 "failed" 算失败，"skipped"（本地来源市场 / 无克隆）与 "up_to_date" 都不算。
+   */
+  status?: "updated" | "up_to_date" | "skipped" | "failed";
   before_commit?: string;
   after_commit?: string;
   message: string;
+}
+
+/** 市场一键更新：单个步骤（拉取克隆 / 官方 CLI 升级插件等）的执行结果 */
+export interface MarketplaceUpgradeStep {
+  /** 厂商（claude / codex） */
+  vendor: string;
+  /** 动作对象（插件名或市场名） */
+  target: string;
+  ok: boolean;
+  message: string;
+}
+
+/** 市场一键更新报告（`upgrade_marketplace_plugins` 返回） */
+export interface MarketplaceUpgradeReport {
+  marketplace: string;
+  steps: MarketplaceUpgradeStep[];
+  /** 成功升级的插件，形如 `plugin@marketplace` */
+  upgraded_plugins: string[];
+  /** 未找到官方 CLI 的厂商（如 ["claude"] / ["codex"]），后端会回退到市场克隆 */
+  cli_missing: string[];
 }
 
 export interface Skill {

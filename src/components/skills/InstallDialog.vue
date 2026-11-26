@@ -425,7 +425,7 @@ const submitLabel = computed(() => {
       @click.self="!busy && emit('close')"
     >
       <div
-        class="modal-shell w-full max-w-[560px]"
+        class="modal-shell flex w-full max-w-[560px] flex-col"
       >
         <div class="modal-header">
           <h3 class="text-[15px] font-semibold" style="color: var(--c-text);">{{ isBind ? t("skills.bind_source_title") : t("skills.install") }}</h3>
@@ -437,16 +437,9 @@ const submitLabel = computed(() => {
               v-for="option in modeOptions"
               :key="option.key"
               type="button"
-              class="install-mode-tab"
-              :class="sourceMode === option.key ? 'font-medium' : ''"
+              class="ui-btn install-mode-tab"
+              :class="sourceMode === option.key ? 'ui-btn-primary' : 'ui-btn-secondary'"
               :disabled="busy"
-              :style="{
-                background: sourceMode === option.key ? 'var(--c-primary)' : 'var(--c-surface)',
-                borderColor: 'var(--c-border)',
-                color: sourceMode === option.key ? 'white' : 'var(--c-text)',
-                opacity: busy ? 0.6 : 1,
-                cursor: busy ? 'not-allowed' : 'pointer',
-              }"
               @click="sourceMode = option.key as 'folder' | 'git' | 'command'"
             >
               {{ option.label }}
@@ -536,7 +529,8 @@ const submitLabel = computed(() => {
             />
             <button
               v-if="sourceMode === 'folder'"
-              class="install-browse-button"
+              type="button"
+              class="ui-btn ui-btn-secondary install-browse-button"
               :disabled="busy"
               @click="pickFolder"
             >
@@ -631,8 +625,7 @@ const submitLabel = computed(() => {
             <button
               v-if="pendingLinks"
               type="button"
-              class="mt-2 inline-flex items-center gap-1 rounded px-2 py-1 text-xs"
-              style="background: var(--c-primary); color: white;"
+              class="ui-btn ui-btn-primary mt-2"
               :disabled="retryingLinks"
               @click="retryFailedLinks"
             >
@@ -643,16 +636,16 @@ const submitLabel = computed(() => {
         </div>
         <div class="modal-actions install-actions">
           <button
-            class="install-cancel-button"
-            style="border-color: var(--c-border); color: var(--c-text);"
+            type="button"
+            class="ui-btn ui-btn-secondary"
             @click="emit('close')"
             :disabled="busy"
           >
             {{ t("settings.cancel") }}
           </button>
           <button
-            class="install-submit-button"
-            style="background: var(--c-primary); color: white;"
+            type="button"
+            class="ui-btn ui-btn-primary"
             @click="handleInstall"
             :disabled="busy"
           >
